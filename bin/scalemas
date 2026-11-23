@@ -1,0 +1,14 @@
+#!/usr/bin/env python3
+"""Entry point; symlink it onto PATH (e.g. ~/.local/bin/scalemas)."""
+import os, sys
+
+if sys.version_info < (3, 11):
+    sys.exit('scalemas needs Python 3.11 or newer.')
+try:
+    import yaml  # noqa: F401
+except ImportError:
+    sys.exit(f'scalemas needs PyYAML for {sys.executable}: pip install pyyaml (or apt install python3-yaml).')
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.realpath(__file__))))
+from scalemas.cli import main  # noqa: E402
+
+sys.exit(main())

@@ -1,0 +1,259 @@
+"""Agents: prompt rendering, presets and generated CLI configs (the MCP command must really serve; Codex must
+accept the overrides), launching into tmux windows, tell/ps/stop, and the loop runner, all driven against fake
+`claude` / `codex` / `agy` executables and a private tmux server."""
+import json, os, shutil, stat, subprocess, sys, tempfile, time, unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.dirname(HERE))
+from scalemas import agents  # noqa: E402
+from scalemas.store import SUBDIR, Store  # noqa: E402
+from test_store import project, read, write  # noqa: E402
+
+# Logs its arguments and environment, prints events like the real CLIs' JSON output, then logs stdin lines.
+FAKE = '''#!/usr/bin/env python3
+import json, os, sys
+def log(x):
+    with open(os.environ["FAKE_LOG"], "a") as f:
+        f.write(json.dumps(x) + "\\n")
+log(dict(argv=sys.argv[1:], agent=os.environ.get("SCALEMAS_AGENT"), timeout=os.environ.get("MCP_TOOL_TIMEOUT"),
+         proxy=os.environ.get("HTTPS_PROXY"), cwd=os.getcwd()))
+if os.path.basename(sys.argv[0]) == "agy":
+    print(json.dumps({"event": "init", "conversation_id": "C-9"}))
+else:
+    print(json.dumps({"type": "thread.started", "thread_id": "T-123"}))
+print(json.dumps({"type": "assistant", "message": {"content": [{"type": "text", "text": "did round"}]}}), flush=True)
+if os.environ.get("FAKE_TUI"):
+    for line in sys.stdin:
+        log(dict(typed=line.strip()))
+'''
+
+
+def tool_project(evaluator='  command: python3 eval.py {path}\n  objectives: [min n]\n', agents_yaml=''):
+    root = project('workspace: w/{name}\n' + (f'evaluator:\n{evaluator}' if evaluator else '') + agents_yaml)
+    write(os.path.join(root, SUBDIR, 'GOAL.md'), '<!-- template comment -->\nFind n. Work in {{workspace}} of {{root}}; keep {{x}}.\n')
+    return Store(root)
+
+
+PRESETS = '''agents:
+  fable:
+    cli: claude
+    args: [--x]
+    config: |
+      {"model": "fable", "effortLevel": "xhigh"}
+  astra:
+    cli: codex
+    env: {HTTPS_PROXY: "socks5h://127.0.0.1:1080"}
+    config: |
+      model = "gpt-6.2-astra"
+      [shell_environment_policy]
+      exclude = ["HTTPS_PROXY"]
+      [projects."/tmp/x.y"]
+      trust_level = "trusted"
+  carbon:
+    cli: agy
+    args: [--y]
+    config: |
+      {"model": "Gemini 4 Carbon (High)"}
+'''
+
+
+def serve_publish(srv, cwd, **args):
+    """Output of the configured MCP server, started in `cwd`, for one publish_message call."""
+    call = dict(jsonrpc='2.0', id=1, method='tools/call', params=dict(
+        name='publish_message', arguments=dict(subject='s', body='see notes.md', rationale='', **args)))
+    return subprocess.run([srv['command']] + srv['args'], capture_output=True, text=True, cwd=cwd,
+                          env=dict(os.environ, **srv['env']), input=json.dumps(call)).stdout
+
+
+def rec(st, preset, name, **kw):
+    return {**agents.preset(st, preset), 'name': name, 'brief': '', 'mode': 'interactive', 'rounds': 0, **kw}
+
+
+class Prompt(unittest.TestCase):
+    def test_blocks(self):
+        st = tool_project()
+        p = agents.render_prompt(st, 'a1', dict(brief='Try primes.'))
+        self.assertIn(f'Find n. Work in w/a1 of {st.root}; keep {{{{x}}}}.', p)
+        self.assertNotIn('template comment', p)
+        self.assertIn('6. SUBMIT what you build', p)
+        self.assertIn('the best submission for each objective (min n)', p)
+        self.assertNotIn('`track`', p)
+        self.assertNotIn('unattended', p)
+        self.assertIn('# Notes from the human\n\nTry primes.', p)
+        self.assertIn('`w/a1`', p)
+        self.assertNotIn('{{name', p)
+        p = agents.render_prompt(tool_project('  a:\n    command: x\n  b:\n    command: y\n    objectives: [max s]\n'),
+                                 'a1', dict(mode='loop'))
+        self.assertIn('and `track` set to one of "a", "b"', p)
+        self.assertIn('(a: pass/fail; b: max s)', p)
+        self.assertIn('You run unattended, in rounds', p)
+        p = agents.render_prompt(tool_project(None), 'a1', {})
+        self.assertNotIn('SUBMIT', p)
+        self.assertNotIn('Notes from the human', p)
+        self.assertNotIn('best submissions', p)
+
+
+class Configs(unittest.TestCase):
+    def test_presets(self):
+        st = tool_project(agents_yaml=PRESETS)
+        self.assertEqual(agents.preset(st, 'fable')['model'], 'fable')
+        self.assertEqual(agents.preset(st, 'astra')['model'], 'gpt-6.2-astra')
+        self.assertEqual(agents.preset(st, 'carbon')['model'], 'Gemini 4 Carbon (High)')
+        self.assertEqual(agents.preset(st, 'claude'), dict(preset='claude', cli='claude', args=[], config='', env={},
+                                                           model='claude'))
+        with self.assertRaisesRegex(Exception, "Unknown preset 'gemini'; defined: claude, codex, agy, fable, astra, carbon"):
+            agents.preset(st, 'gemini')
+        bad = tool_project(agents_yaml='agents:\n  b:\n    cli: claude\n    config: "{model: x}"\n')
+        with self.assertRaisesRegex(Exception, 'preset b: config is not valid JSON'):
+            agents.preset(bad, 'b')
+
+    def test_claude_files_and_mcp_command(self):
+        st = tool_project(agents_yaml=PRESETS)
+        r = rec(st, 'fable', 'a1')
+        agents.prepare(st, r)
+        d = os.path.join(st.dir, 'agents', 'a1')
+        self.assertEqual(stat.S_IMODE(os.stat(d).st_mode), 0o700)
+        self.assertEqual(json.loads(read(os.path.join(d, 'settings.json')))['effortLevel'], 'xhigh')
+        self.assertNotIn('config', json.loads(read(os.path.join(d, 'agent.json'))))
+        cmd = agents.command(st, agents.record(st, 'a1'))
+        self.assertEqual(cmd, ['claude', '--mcp-config', os.path.join(d, 'mcp.json'), '--settings',
+                               os.path.join(d, 'settings.json'), '--x'])
+        srv = json.loads(read(os.path.join(d, 'mcp.json')))['mcpServers']['scalemas']
+        self.assertIn('Published as M0.', serve_publish(srv, os.path.join(st.root, 'w', 'a1')))
+        st.refresh()
+        self.assertEqual((st.msgs[0]['author'], st.msgs[0]['model']), ('a1', 'fable'))
+
+    def test_agy_files_and_command(self):
+        st = tool_project(agents_yaml=PRESETS)
+        agents.prepare(st, rec(st, 'carbon', 'a3'))
+        d, ws = os.path.join(st.dir, 'agents', 'a3'), os.path.join(st.root, 'w', 'a3')
+        self.assertEqual(agents.command(st, agents.record(st, 'a3')), ['agy', '--settings', os.path.join(d, 'settings.json'),
+                                                                      '--y', '-i'])
+        self.assertEqual(agents.command(st, agents.record(st, 'a3'), headless=True, resume='C-1')[-5:],
+                         ['--output-format', 'stream-json', '--conversation', 'C-1', '-p'])
+        self.assertEqual(json.loads(read(os.path.join(d, 'settings.json'))),
+                         {'model': 'Gemini 4 Carbon (High)', 'trustedWorkspaces': [ws]})
+        srv = json.loads(read(os.path.join(ws, '.agents', 'mcp_config.json')))['mcpServers']['scalemas']
+        self.assertEqual(srv['timeoutSeconds'], agents.TOOL_TIMEOUT)
+        write(os.path.join(ws, 'notes.md'), '')
+        self.assertIn('Published as M0.', serve_publish(srv, ws, refs=['notes.md']))
+        st.refresh()
+        self.assertEqual((st.msgs[0]['author'], st.msgs[0]['refs']), ('a3', ['w/a3/notes.md']))
+
+    def test_codex_overrides(self):
+        st = tool_project(agents_yaml=PRESETS)
+        agents.prepare(st, rec(st, 'astra', 'a2'))
+        cmd = agents.command(st, agents.record(st, 'a2'), headless=True, resume='T-1')
+        self.assertEqual(cmd[:3], ['codex', 'exec', 'resume'])
+        self.assertEqual(cmd[-1], 'T-1')
+        self.assertIn('model="gpt-6.2-astra"', cmd)
+        self.assertIn('projects={"/tmp/x.y" = {trust_level = "trusted"}}', cmd)
+        self.assertIn(f'mcp_servers.scalemas.args=["--project", "{st.root}", "serve"]', cmd)
+        if not shutil.which('codex'):
+            self.skipTest('codex is not installed')
+        opts = agents.command(st, agents.record(st, 'a2'))[1:]
+        out = subprocess.run(['codex'] + opts + ['mcp', 'list'], capture_output=True, text=True)
+        self.assertEqual(out.returncode, 0, out.stderr)            # Codex accepts every override
+        self.assertRegex(out.stdout, r'scalemas\s+\S+/bin/scalemas\s+--project \S+ serve\s+SCALEMAS_AGENT=\*+, SCALEMAS_MODEL')
+
+
+class Fakes(unittest.TestCase):
+    """Fake CLIs on PATH and a private tmux server for each test."""
+
+    def setUp(self):
+        self.bindir = tempfile.mkdtemp()
+        for cli in ('claude', 'codex', 'agy'):
+            write(fake := os.path.join(self.bindir, cli), FAKE)
+            os.chmod(fake, 0o755)
+        self.calls = os.path.join(self.bindir, 'calls')
+        self.env = dict(os.environ)
+        os.environ.pop('TMUX', None)
+        os.environ.update(PATH=self.bindir + os.pathsep + os.environ['PATH'], FAKE_LOG=self.calls,
+                          TMUX_TMPDIR=tempfile.mkdtemp())
+        agents.PAUSE = 0
+
+    def tearDown(self):
+        subprocess.run(['tmux', 'kill-server'], capture_output=True)
+        os.environ.clear()
+        os.environ.update(self.env)
+
+    def logged(self, n, timeout=10):
+        t = time.time()
+        while time.time() - t < timeout:
+            lines = read(self.calls).splitlines() if os.path.exists(self.calls) else []
+            if len(lines) >= n:
+                return [json.loads(x) for x in lines]
+            time.sleep(0.2)
+        self.fail(f'fewer than {n} log lines: {lines}')
+
+
+class Windows(Fakes):
+    def test_launch_tell_ps_stop(self):
+        os.environ['FAKE_TUI'] = '1'
+        st = tool_project(agents_yaml=PRESETS)
+        self.assertIn('started a1 in tmux window smas-', agents.launch(st, rec(st, 'fable', 'a1')))
+        agents.launch(st, rec(st, 'astra', 'a2'))
+        agents.launch(st, rec(st, 'carbon', 'a3'))
+        self.assertEqual(agents.windows(st), {'a1', 'a2', 'a3'})
+        calls = sorted(self.logged(3), key=lambda c: c['agent'])
+        self.assertTrue(calls[0]['argv'][-1].startswith('You are `a1`'))
+        self.assertEqual(calls[0]['timeout'], str(agents.TOOL_TIMEOUT * 1000))
+        self.assertEqual(calls[0]['cwd'], os.path.join(st.root, 'w', 'a1'))
+        self.assertEqual((calls[1]['agent'], calls[1]['proxy']), ('a2', 'socks5h://127.0.0.1:1080'))
+        self.assertEqual(calls[2]['argv'][-2], '-i')
+        self.assertTrue(calls[2]['argv'][-1].startswith('You are `a3`'))
+        with self.assertRaisesRegex(Exception, 'a1 is already running'):
+            agents.launch(st, rec(st, 'fable', 'a1'))
+        self.assertEqual(agents.tell(st, 'a1', 'Look at primes.'), 'a1: typed into its window')
+        self.assertIn({'typed': 'Look at primes.'}, self.logged(4))
+        self.assertRegex(agents.ps(st), r'a1 +fable +fable +interactive +running')
+        agents.stop(st, 'a1')
+        self.assertEqual(agents.windows(st), {'a2', 'a3'})
+        self.assertRegex(agents.ps(st), r'a1 .* stopped')
+
+
+class Loop(Fakes):
+    def run_loop(self, preset, rounds, inbox=None):
+        st = tool_project(agents_yaml=PRESETS)
+        agents.prepare(st, rec(st, preset, 'a1', mode='loop', rounds=rounds))
+        if inbox:
+            write(os.path.join(st.dir, 'agents', 'a1', 'inbox.md'), inbox)
+        agents.run_loop(st, 'a1')
+        return st, [c['argv'] for c in self.logged(rounds)]
+
+    def test_claude_rounds_continue_and_inbox(self):
+        st, calls = self.run_loop('fable', 3, inbox='Look at primes.')
+        self.assertEqual(len(calls), 3)
+        self.assertNotIn('--continue', calls[0])
+        self.assertIn('Find n.', calls[0][-1])
+        self.assertIn('You run unattended, in rounds', calls[0][-1])
+        self.assertIn('--continue', calls[1])
+        self.assertIn('--settings', calls[1])
+        self.assertTrue(calls[1][-1].startswith('Round 2.'))
+        self.assertIn('Message from the human running this project:\nLook at primes.', calls[1][-1])
+        self.assertNotIn('primes', calls[2][-1])                     # the inbox is delivered once
+        self.assertEqual(agents.record(st, 'a1')['round'], 3)
+        self.assertIn('text: did round', agents.log(st, 'a1'))
+
+    def test_codex_resumes_its_thread(self):
+        st, calls = self.run_loop('astra', 2)
+        self.assertEqual(calls[0][0], 'exec')
+        self.assertIn('model="gpt-6.2-astra"', calls[1])
+        self.assertEqual(calls[1][:2], ['exec', 'resume'])
+        self.assertEqual(calls[1][-2], 'T-123')
+
+    def test_agy_resumes_its_conversation(self):
+        st, calls = self.run_loop('carbon', 2)
+        self.assertEqual(calls[0][-2], '-p')
+        self.assertEqual(calls[1][-4:-1], ['--conversation', 'C-9', '-p'])
+
+    def test_stop_file_ends_the_loop(self):
+        st = tool_project()
+        agents.prepare(st, rec(st, 'claude', 'a1', mode='loop'))
+        open(os.path.join(st.dir, 'STOP'), 'w').close()
+        agents.run_loop(st, 'a1')                                    # returns without running a round
+        self.assertNotIn('round', agents.record(st, 'a1'))
+
+
+if __name__ == '__main__':
+    unittest.main()

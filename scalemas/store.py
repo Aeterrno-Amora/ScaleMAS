@@ -1,0 +1,406 @@
+"""The ScaleMAS board (arXiv 2610.16120): a project's shared record of linked messages, its rules, its ranking
+and its evaluator.
+
+A project keeps its state in <root>/.substrate/:
+  config.yaml     settings (templates/config.yaml documents every key)
+  GOAL.md         the task, written by the human; becomes part of every agent's prompt
+  NOTICE.md       optional; its first NOTICE_CHARS characters head every search result
+  messages.jsonl  the board: one message per line, append only, written under flock; a reader ignores an
+                  incomplete last line, so reads need no lock
+  submissions/    M<id>-<name>: the copy of each passed submission that the evaluator ran on
+  agents/NAME/    per-agent launch files, inbox and log (see agents.py)
+
+Rules, as in the paper (§2.3, App. C.1):
+- A message is (subject, body, rationale, refs).  A ref is an earlier message `M<n>` or a file or directory
+  path.  publish rejects the whole message if a ref does not exist or is not named: a message ref in the
+  rationale, a path (or its basename) in the body or the rationale.  Paths are stored relative to the root
+  (absolute outside it); a submission's path becomes that of its evaluated copy.
+- Citation weight: s = 0 at birth; each later message citing m moves s_m a fraction alpha toward 1; each
+  publish multiplies every weight by `decay`.  The publish count is the clock, so weights do not fade while
+  nobody works.  File refs carry no weight.
+- Ranking: messages with a positive BM25 score, by s_m + BM25 / max BM25 (ties: earlier first).  Readers
+  never see a message's author or weight.
+Beyond the paper: a message may carry a submission, which an evaluator checks before it is published; the
+best submission for each objective heads every search.
+"""
+import copy, fcntl, json, math, os, re, shlex, shutil, signal, subprocess, tempfile, threading, time
+from collections import Counter, defaultdict
+import yaml
+
+SUBDIR = '.substrate'
+NOTICE_CHARS = 600
+MSG_RE = re.compile(r'^(?:M|Message)(\d+)$', re.I)
+USER_CONFIG = os.path.expanduser('~/.config/scalemas/config.yaml')
+
+DEFAULTS = {
+    'workspace': 'agents/{name}',
+    'search': {'k': 8, 'alpha': 0.3, 'decay': 0.99, 'k1': 1.5, 'b': 0.75, 'reshow_minutes': 60, 'wait_hours': 24},
+    'messages': {'subject_chars': 400, 'body_chars': 4000, 'rationale_chars': 1200, 'max_refs': 32},
+    'evaluator': {},
+    'agents': {'claude': {'cli': 'claude'}, 'codex': {'cli': 'codex'}, 'agy': {'cli': 'agy'}},
+}
+
+
+class Reject(Exception):
+    """A rule violation, a failed evaluation or a configuration error, reported verbatim."""
+
+
+def merge(base, over):
+    out = copy.deepcopy(base)
+    for k, v in over.items():
+        out[k] = merge(out[k], v) if isinstance(v, dict) and isinstance(out.get(k), dict) else v
+    return out
+
+
+def find_root(start=None):
+    """The project root: $SCALEMAS_PROJECT, else the nearest directory at or above `start` (default: the cwd)
+    that holds .substrate/."""
+    if os.environ.get('SCALEMAS_PROJECT'):
+        return os.path.realpath(os.environ['SCALEMAS_PROJECT'])
+    d = os.path.realpath(start or os.getcwd())
+    while not os.path.isdir(os.path.join(d, SUBDIR)):
+        if os.path.dirname(d) == d:
+            raise Reject(f'No {SUBDIR}/ in {start or os.getcwd()} or above; run `scalemas init` in the project root.')
+        d = os.path.dirname(d)
+    return d
+
+
+def load_config(root):
+    """DEFAULTS, then ~/.config/scalemas/config.yaml (presets), then the project's config.yaml."""
+    cfg = DEFAULTS
+    for f in (USER_CONFIG, os.path.join(root, SUBDIR, 'config.yaml')):
+        if os.path.isfile(f):
+            with open(f) as fh:
+                try:
+                    cfg = merge(cfg, yaml.safe_load(fh) or {})
+                except yaml.YAMLError as e:
+                    raise Reject(f'{f}: {e}')
+    return cfg
+
+
+def parse_tracks(ev):
+    """{track: {command, objectives: [(min|max, metric)], timeout}} from the evaluator config.  The single-track
+    form (`command` at the top level) has the one track ''."""
+    out = {}
+    for name, spec in ({'': ev} if 'command' in ev else ev).items():
+        where = f'evaluator track {name!r}' if name else 'evaluator'
+        if not isinstance(spec, dict) or not spec.get('command'):
+            raise Reject(f'{where}: needs a command.')
+        objs = []
+        for o in spec.get('objectives') or []:
+            d, _, metric = str(o).strip().partition(' ')
+            if d not in ('min', 'max') or not metric.strip():
+                raise Reject(f'{where}: objective {o!r} must read "min METRIC" or "max METRIC".')
+            objs.append((d, metric.strip()))
+        out[str(name)] = dict(command=spec['command'], objectives=objs, timeout=spec.get('timeout', 900))
+    return out
+
+
+def terms(text):
+    """Lower-cased alphanumeric words plus adjacent-word bigrams, so exact wording ranks higher;
+    digit-group commas are dropped (59,806 == 59806)."""
+    w = re.findall(r'[a-z0-9]+', re.sub(r'(?<=\d),(?=\d{3}(?!\d))', '', text.lower()))
+    return w + [a + ' ' + b for a, b in zip(w, w[1:])]
+
+
+def num(v):
+    return f'{v:,}' if isinstance(v, (int, float)) and not isinstance(v, bool) else str(v)
+
+
+class Store:
+    """The board's index.  Safe for the threads of one server: refresh, the only writer of the index, holds a
+    lock; everything else reads lists that only grow."""
+
+    def __init__(self, root):
+        self.root = root
+        self.dir = os.path.join(root, SUBDIR)
+        self.cfg = load_config(root)
+        self.tracks = parse_tracks(self.cfg['evaluator'] or {})
+        self.me = os.environ.get('SCALEMAS_AGENT') or 'human'
+        # Relative paths from this process: an agent's (its MCP server may run anywhere), else the user's.
+        self.base = self.workspace(self.me) if self.me != 'human' else os.getcwd()
+        for d in ('submissions', 'agents'):
+            os.makedirs(os.path.join(self.dir, d), exist_ok=True)
+        self.file = os.path.join(self.dir, 'messages.jsonl')
+        open(self.file, 'a').close()
+        self.mu = threading.Lock()
+        self.msgs, self.off = [], 0
+        self.post = defaultdict(dict)       # term -> {id: tf}
+        self.dlen, self.total = [], 0
+        self.cited_by = defaultdict(list)    # id -> citing ids, ascending
+        self.subs = defaultdict(list)        # track -> ids of passed submissions, ascending
+
+    # -- paths ---------------------------------------------------------------------------
+    def workspace(self, name):
+        w = os.path.realpath(os.path.join(self.root, self.cfg['workspace'].format(name=name)))
+        if not w.startswith(self.root + os.sep):
+            raise Reject(f'workspace {w} must be a subdirectory of the project {self.root}.')
+        return w
+
+    def resolve(self, path):
+        """Absolute path of a file ref or submission: relative to the base if it exists there, else to the root.
+        Symbolic links are kept, as their names carry meaning."""
+        path = os.path.expanduser(str(path).strip())
+        p = os.path.abspath(os.path.join(self.base, path))
+        return p if os.path.exists(p) else os.path.abspath(os.path.join(self.root, path))
+
+    def disp(self, path):
+        """A path as agents should type it: relative to the root when inside it."""
+        return os.path.relpath(path, self.root) if path.startswith(self.root + os.sep) else path
+
+    # -- reading -------------------------------------------------------------------------
+    def refresh(self):
+        with self.mu:
+            with open(self.file, 'rb') as f:
+                f.seek(self.off)
+                data = f.read()
+            end = data.rfind(b'\n') + 1
+            for line in data[:end].splitlines():
+                self._add(json.loads(line))
+            self.off += end
+
+    def _add(self, m):
+        i = m['id']
+        assert i == len(self.msgs), f'messages.jsonl out of order at id {i}'
+        self.msgs.append(m)
+        sub = m.get('submit')
+        tf = Counter(terms(' '.join((m['subject'], m['body'], m['rationale'], sub['path'] if sub else ''))))
+        for t, c in tf.items():
+            self.post[t][i] = c
+        n = sum(tf.values())
+        self.dlen.append(n)
+        self.total += n
+        for r in m['refs']:
+            if g := MSG_RE.match(r):
+                self.cited_by[int(g[1])].append(i)
+        if sub:
+            self.subs[sub.get('track', '')].append(i)
+
+    def weight(self, i):
+        a, g = self.cfg['search']['alpha'], self.cfg['search']['decay']
+        s, prev = 0.0, i
+        for c in self.cited_by.get(i, ()):
+            s = s * g ** (c - prev)
+            s += a * (1 - s)
+            prev = c
+        return s * g ** (len(self.msgs) - 1 - prev)
+
+    def rank(self, query):
+        """Ids of all messages matching the query, best first."""
+        self.refresh()
+        sc = self.cfg['search']
+        n, rel = len(self.msgs), Counter()
+        if n:
+            avg = self.total / n
+            for t in set(terms(query)):
+                p = self.post.get(t)
+                if not p:
+                    continue
+                idf = math.log(1 + (n - len(p) + 0.5) / (len(p) + 0.5))
+                for i, tf in p.items():
+                    rel[i] += idf * tf * (sc['k1'] + 1) / (tf + sc['k1'] * (1 - sc['b'] + sc['b'] * self.dlen[i] / avg))
+        top = max(rel.values(), default=0)
+        return sorted((i for i in rel if rel[i] > 0), key=lambda i: (-(self.weight(i) + rel[i] / top), i))
+
+    def ordered(self, track, objective=None):
+        """Passed submissions of a track, best first by the objective (min|max, metric); newest first without one."""
+        ids = self.subs.get(track, [])
+        if objective is None:
+            return ids[::-1]
+        sign, keyed = 1 if objective[0] == 'min' else -1, []
+        for i in ids:
+            if isinstance(v := self.msgs[i]['submit']['metrics'].get(objective[1]), (int, float)):
+                keyed.append((sign * v, i))
+        return [i for _, i in sorted(keyed)]
+
+    def bests(self):
+        """[(label, id)]: the best submission for each objective of each track; for a track without objectives,
+        its newest passed submission."""
+        out = []
+        for t, spec in self.tracks.items():
+            for o in spec['objectives'] or [None]:
+                if ids := self.ordered(t, o):
+                    out.append(((f'{t}: ' if t else '') + (' '.join(o) if o else 'newest passed'), ids[0]))
+        return out
+
+    def chain(self, i):
+        """Ids of message i and everything it rests on through message refs (its evidence chain)."""
+        seen, todo = set(), [i]
+        while todo:
+            j = todo.pop()
+            if j not in seen:
+                seen.add(j)
+                todo += [int(g[1]) for r in self.msgs[j]['refs'] if (g := MSG_RE.match(r))]
+        return sorted(seen)
+
+    # -- display -------------------------------------------------------------------------
+    def brief(self, i):
+        s = self.msgs[i]['subject'].replace('\n', ' ')
+        return f'M{i} — {s[:140]}{"…" if len(s) > 140 else ""}'
+
+    def submit_line(self, s):
+        met = ', '.join(f'{k} {num(v)}' for k, v in s['metrics'].items())
+        return f'submit: {s["path"]}{" [" + s["track"] + "]" if s.get("track") else ""} passed{": " + met if met else ""}'
+
+    def abstract(self, i, best=()):
+        """What searches show of a message: subject, submission, refs and citers.  best: objectives it leads."""
+        m = self.msgs[i]
+        out = [f'M{i} ({m["time"]}){" [best for " + "; ".join(best) + "]" if best else ""} {m["subject"]}']
+        if 'submit' in m:
+            out.append('  ' + self.submit_line(m['submit']))
+        if m['refs']:
+            out.append('  refs: ' + ', '.join(m['refs']))
+        if by := self.cited_by.get(i):
+            out.append('  referenced by: ' + ', '.join(f'M{c}' for c in reversed(by[-8:]))
+                       + (f' and {len(by) - 8} earlier' if len(by) > 8 else ''))
+        return '\n'.join(out)
+
+    def show(self, i):
+        """The whole message, with its refs and newest citers by subject."""
+        m = self.msgs[i]
+        out = [f'=== M{i} · {m["time"]}', f'subject: {m["subject"]}', f'body:\n{m["body"]}', f'rationale: {m["rationale"]}']
+        if s := m.get('submit'):
+            out.append(self.submit_line(s) + (f' — {s["summary"]}' if s.get('summary') else ''))
+        if m['refs']:
+            out.append('refs:\n' + '\n'.join('  ' + (self.brief(int(g[1])) if (g := MSG_RE.match(r)) else r)
+                                             for r in m['refs']))
+        if by := self.cited_by.get(i):
+            more = f', {len(by) - 8} earlier not shown' if len(by) > 8 else ''
+            out.append(f'referenced by ({len(by)}{more}):\n' + '\n'.join('  ' + self.brief(c) for c in reversed(by[-8:])))
+        return '\n'.join(out)
+
+    def header(self):
+        h = f'[board: {len(self.msgs)} messages]'
+        f = os.path.join(self.dir, 'NOTICE.md')
+        if os.path.isfile(f):
+            with open(f) as fh:
+                if note := fh.read().strip()[:NOTICE_CHARS]:
+                    h += f'\n[notice from the humans running this project: {note}]'
+        return h
+
+    # -- writing -------------------------------------------------------------------------
+    def check(self, subject, body, rationale, refs):
+        """Normalized (subject, body, rationale, refs), or Reject."""
+        lim = self.cfg['messages']
+        subject, body, rationale = (str(x or '').strip() for x in (subject, body, rationale))
+        if not subject or not body:
+            raise Reject('subject and body must be non-empty.')
+        for field, text in (('subject', subject), ('body', body), ('rationale', rationale)):
+            if len(text) > lim[field + '_chars']:
+                raise Reject(f'{field} has {len(text):,} characters; the limit is {lim[field + "_chars"]:,}. '
+                             'Put long content in a file and reference it.')
+        out, bad, unnamed = [], [], []
+        for r in ([refs] if isinstance(refs, str) else refs or []):
+            r = str(r).strip()
+            if not r:
+                continue
+            if g := MSG_RE.match(r):
+                r, ok = f'M{int(g[1])}', int(g[1]) < len(self.msgs)
+                named = re.search(rf'(?<![A-Za-z0-9])(?:M|Message){int(g[1])}(?!\d)', rationale, re.I)
+            else:
+                p = self.resolve(r)
+                given, r, ok = r, self.disp(p), os.path.exists(p)
+                named = any(x in body or x in rationale for x in (given, r, os.path.basename(p)))
+            if r in out:
+                continue
+            out.append(r)
+            if not ok:
+                bad.append(r)
+            elif not named:
+                unnamed.append(r)
+        if len(out) > lim['max_refs']:
+            raise Reject(f'{len(out)} refs; the limit is {lim["max_refs"]}.')
+        if bad:
+            raise Reject(f'Rejected, nothing written: ref(s) {", ".join(bad)} do not exist (the board has '
+                         f'M0..M{len(self.msgs) - 1}; paths are relative to {self.root} or to your workspace).')
+        if unnamed:
+            raise Reject('Rejected, nothing written: the rationale must name every message ref with what it '
+                         'contributed, and the body or rationale every file ref; not named: ' + ', '.join(unnamed) + '.')
+        return subject, body, rationale, out
+
+    def evaluate(self, path, track=None):
+        """Run a track's evaluator on a fresh copy of `path`.  Returns (submission record, the copy's path); the
+        copy sits in a private temporary directory under submissions/ until publish renames it."""
+        if not self.tracks:
+            raise Reject('This project has no evaluator: publish without submit.')
+        if '' in self.tracks:
+            track = ''
+        elif track not in self.tracks:
+            raise Reject(f'Rejected, nothing written: a submission needs a track, one of: {", ".join(self.tracks)}.')
+        spec = self.tracks[track]
+        p = self.resolve(path)
+        if not os.path.exists(p):
+            raise Reject(f'Rejected, nothing written: {path} does not exist.')
+        tmp = tempfile.mkdtemp(prefix='.pending-', dir=os.path.join(self.dir, 'submissions'))
+        cp = os.path.join(tmp, os.path.basename(p))
+        try:
+            if os.path.isdir(p):
+                shutil.copytree(p, cp, symlinks=True)
+            else:
+                shutil.copyfile(p, cp)
+                os.chmod(cp, 0o444)
+            res = self.run_evaluator(spec, cp)
+            if not res['ok']:
+                raise Reject(f'Rejected, nothing written: the evaluator did not pass {self.disp(p)}: '
+                             f'{res.get("summary") or json.dumps(res, ensure_ascii=False)[:1000]}')
+            metrics = res.get('metrics') or {}
+            if missing := [m for _, m in spec['objectives'] if not isinstance(metrics.get(m), (int, float))]:
+                raise Reject(f'Rejected, nothing written: the evaluator passed {self.disp(p)} but reported no number '
+                             f'for {", ".join(missing)}: {json.dumps(res, ensure_ascii=False)[:1000]}')
+        except BaseException:
+            shutil.rmtree(tmp, ignore_errors=True)
+            raise
+        sub = dict(metrics=metrics)
+        if track:
+            sub['track'] = track
+        if res.get('summary'):
+            sub['summary'] = str(res['summary'])
+        return sub, cp
+
+    def run_evaluator(self, spec, path):
+        """The JSON object on the evaluator's last stdout line; the command runs in the project root in its own
+        process group, which is killed on timeout."""
+        proc = subprocess.Popen(spec['command'].replace('{path}', shlex.quote(path)), shell=True, cwd=self.root,
+                                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                text=True, errors='replace', start_new_session=True)
+        try:
+            out, err = proc.communicate(timeout=spec['timeout'])
+        except subprocess.TimeoutExpired:
+            os.killpg(proc.pid, signal.SIGKILL)
+            proc.communicate()
+            raise Reject(f'Rejected, nothing written: the evaluator timed out after {spec["timeout"]} s.')
+        try:
+            res = json.loads((out.strip().splitlines() or [''])[-1])
+            assert isinstance(res, dict) and 'ok' in res
+        except (ValueError, AssertionError):
+            raise Reject(f'Rejected, nothing written: the evaluator failed (exit {proc.returncode}).\n'
+                         f'stdout tail: {out[-800:]}\nstderr tail: {err[-1200:]}')
+        return res
+
+    def publish(self, subject, body, rationale, refs=(), submit=None, track=None):
+        """Append a message; returns its id.  With `submit`, the path is evaluated first (see evaluate) and the
+        message is published only if it passes, keeping the evaluated copy as submissions/M<id>-<name>, which
+        becomes the submission's path."""
+        self.refresh()
+        self.check(subject, body, rationale, refs)          # fail before a long evaluation
+        sub, cp = self.evaluate(submit, track) if submit else (None, None)
+        try:
+            with open(os.path.join(self.dir, 'lock'), 'w') as lk:
+                fcntl.flock(lk, fcntl.LOCK_EX)
+                self.refresh()
+                subject, body, rationale, refs = self.check(subject, body, rationale, refs)
+                i = len(self.msgs)
+                m = dict(id=i, time=time.strftime('%Y-%m-%d %H:%M'), author=self.me,
+                         model=os.environ.get('SCALEMAS_MODEL', ''), subject=subject, body=body, rationale=rationale,
+                         refs=refs)
+                if sub:
+                    final = os.path.join(self.dir, 'submissions', f'M{i}-{os.path.basename(cp)}')
+                    os.replace(cp, final)
+                    m['submit'] = dict(path=self.disp(final), **sub)
+                with open(self.file, 'a') as f:
+                    f.write(json.dumps(m, ensure_ascii=False) + '\n')
+        finally:
+            if cp:
+                shutil.rmtree(os.path.dirname(cp), ignore_errors=True)
+        self.refresh()
+        return i
