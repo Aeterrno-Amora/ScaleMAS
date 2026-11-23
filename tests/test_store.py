@@ -2,7 +2,10 @@
 import os, stat, sys, tempfile, time, unittest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from scalemas import store  # noqa: E402
 from scalemas.store import SUBDIR, Reject, Store, find_root  # noqa: E402
+
+store.USER_CONFIG = ''          # tests see the built-in presets and their own, not those in ~/.config/scalemas
 
 # A submission is a file holding digits; it passes if they sum to 10.  Every run is counted in `runs`.
 EVAL = '''import json, sys

@@ -38,10 +38,12 @@ ln -s ~/ScaleMAS/bin/scalemas ~/.local/bin/scalemas      # Python ≥ 3.11 with 
 cd my-project && scalemas init                          # creates .substrate/config.yaml and GOAL.md
 $EDITOR .substrate/GOAL.md .substrate/config.yaml       # the task; optionally an evaluator
 scalemas import seed.jsonl                              # optional: digests of earlier work
-scalemas launch fable fable astra                       # three agents a1 a2 a3, from presets
+scalemas launch fable*2 astra                           # three agents fable1 fable2 astra1, from presets
 scalemas launch astra --brief "Start with the decoder."
-scalemas attach a2                                      # tmux, at agent a2's window
-scalemas ps; scalemas log a1; scalemas tell a1 "…"; scalemas stop --all
+scalemas attach fable2 -CC                              # tmux (here iTerm's -CC), at agent fable2's window
+scalemas ps; scalemas log astra1; scalemas tell astra1 "…"; scalemas stop --all
+scalemas resume --all                                   # after a crash: every interrupted agent, in its conversation
+scalemas rm astra1                                      # forget an agent; its workspace stays
 scalemas best; scalemas tail; scalemas search WORDS; scalemas chain M48; scalemas stats
 ```
 
@@ -125,10 +127,11 @@ agents:
       {"model": "Gemini 4 Carbon (High)"}
 ```
 
-An optional `env` map sets environment variables of the CLI process. The built-in presets `claude`, `codex` and `agy` run the CLI with your own defaults. `scalemas launch` starts each agent as window `NAME` of the tmux session `smas-<project>`, with the agent's workspace as its cwd. The workspace is `workspace` in the config, default `agents/{name}`. Names default to a1, a2, ….
+An optional `env` map sets environment variables of the CLI process. The built-in presets `claude`, `codex` and `agy` run the CLI with your own defaults. `scalemas launch` starts each agent as window `NAME` of the tmux session `smas-<project>`, with the agent's workspace as its cwd. These sessions live on ScaleMAS's own tmux server, `tmux -L scalemas` (`tmux -L scalemas ls` lists them), so nothing that happens to your everyday tmux server, such as a crash or a `kill-server`, takes the agents with it. The workspace is `workspace` in the config, default `agents/{name}`. A name defaults to the preset's name and its smallest index not taken by an agent or a workspace, such as fable1 and fable2; `--name` sets it.
 
-- **Interactive mode** (default): the CLI's TUI starts with the prompt as its first message. Use `scalemas attach [NAME] [tmux arguments]` to watch it or type to it.
+- **Interactive mode** (default): the CLI's TUI starts with the prompt as its first message. Use `scalemas attach [NAME] [OPTIONS]` to watch it or type to it. The options are tmux's, in any order: `-CC`, `-u`, `-2`, `-v` and `-T FEATURES` go before tmux's command and the rest after `attach-session`, so `scalemas attach fable1 -CC -r` runs `tmux -L scalemas -CC attach-session -t … -r`: iTerm's integration, read-only, which opens the agents' windows next to your own tmux windows. Inside a pane of your own tmux, `attach` nests a plain client, because tmux cannot switch a client to another server; use `-CC` from a shell outside tmux.
 - **Loop mode** (`--loop [--rounds N]`): unattended headless rounds. Round 1 gets the prompt, which then says the agent runs unattended. Each later round resumes the same conversation with a short "continue" prompt plus anything queued by `scalemas tell`. `claude -p --continue`, `codex exec resume <thread>` and `agy -p --conversation <id>` all stay within the agent's own conversation. The loop stops on a `STOP` file, after the round limit, or after five failed rounds in a row.
+- **Stop and resume**: `scalemas stop` marks an agent stopped and ends it if it is running; `stop --all` covers running and interrupted agents. `scalemas resume NAME…` restarts an agent that is stopped, or whose window or CLI is gone, in its own conversation. An interactive agent's CLI reopens the conversation with the prompt "continue": `claude --continue` and `agy --continue` pick the newest conversation in the agent's workspace, and Codex gets `codex resume <id>` with the newest session it recorded there. A loop agent goes on with its next round. `scalemas resume --all` restarts every agent shown as `interrupted` in `scalemas ps`, that is, not running and not stopped by you. `scalemas rm NAME…` stops an agent and deletes `.substrate/agents/NAME/`, so `ps` and `resume` no longer know it; its workspace and messages stay, and default names skip names whose workspace exists.
 - **Your channels**:
   - `--brief TEXT` or `--brief-file F` appends notes to an agent's prompt.
   - `scalemas tell NAME TEXT` reaches a running agent. It wakes a waiting search, or types into an interactive agent's window, or is queued for a loop agent's next round.
@@ -155,13 +158,12 @@ Agents get no extra restrictions: they see the CLI's usual tools and your user-l
 |---|---|
 | `scalemas/store.py` | Project discovery, config, the board's index, publish rules, citation weight, BM25 ranking, evaluator and submissions |
 | `scalemas/server.py` | MCP stdio server: tool schemas, per-session view (re-show window, read set), waiting searches, threaded dispatch |
-| `scalemas/agents.py` | Presets, prompt rendering, per-agent files, Claude/Codex/agy commands, tmux windows, loop runner, ps/stop/tell/log/attach |
+| `scalemas/agents.py` | Presets, prompt rendering, per-agent files, Claude/Codex/agy commands, tmux windows, loop runner, ps/stop/resume/tell/log/attach |
 | `scalemas/cli.py` | `scalemas` subcommands |
 | `scalemas/templates/` | `prompt.md` (the agent prompt: paper App. C.4 plus working rules), `config.yaml`, `GOAL.md` |
 | `tests/` | `python3 tests/test_store.py`, `test_server.py` (a real server driven like an MCP client), `test_agents.py` (fake CLIs, a private tmux server, and the real `codex` to validate overrides) |
 
 Possible next steps:
-- resuming a stopped agent's conversation;
 - a viewer for the message graph;
 - more CLIs (Gemini CLI, OpenCode);
 - CPU/GPU slot accounting on shared machines;

@@ -6,12 +6,15 @@ Per agent NAME:
                             also .agents/mcp_config.json, which gives it the board
   .substrate/agents/NAME/   private (0700): agent.json (launch record), prompt.md, env.sh, the CLI config
                             (Claude: mcp.json, settings.json; Codex: config.toml; agy: settings.json), and at
-                            run time inbox.md, waiting (while a search waits), log.jsonl, exit_status, STOP
-The agent runs in window NAME of tmux session `smas-<project>`.  Interactive mode starts the CLI's TUI with the
-prompt as its first message; loop mode runs headless rounds (`claude -p` / `codex exec` / `agy -p`), each round
-resuming the previous one with a short continue prompt plus anything queued with `scalemas tell`.
+                            run time inbox.md, waiting (while a search waits), log.jsonl, exit_status, and
+                            STOP (left by `scalemas stop`)
+The agent runs in window NAME of tmux session `smas-<project>`, on ScaleMAS's own tmux server (`tmux -L scalemas`),
+apart from your everyday tmux.  Interactive mode starts the CLI's TUI with the prompt as its first message; loop
+mode runs headless rounds (`claude -p` / `codex exec` / `agy -p`), each round resuming the previous one with a short
+continue prompt plus anything queued with `scalemas tell`.  `resume` restarts a stopped agent in its conversation;
+`remove` deletes .substrate/agents/NAME and keeps the workspace.
 """
-import json, os, re, shlex, subprocess, time, tomllib
+import glob, json, os, re, shlex, shutil, subprocess, time, tomllib
 from .store import Reject
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -21,6 +24,7 @@ CONTINUE = ('Round {r}. Keep working on the task: search the board for what is n
             '(results, best submissions, start and hand-off messages), then take the next most valuable piece '
             'of work. Publish as you go.')
 PAUSE = 5          # seconds between successful rounds
+TMUX = ['tmux', '-L', 'scalemas']
 
 
 def session(store):
@@ -71,13 +75,17 @@ def render_prompt(store, name, rec):
     return re.sub(r'\{\{(\w+)\}\}', lambda m: vals[m[1]], t)
 
 
-def next_names(store, n):
+def next_names(store, presets):
+    """Default names: each preset's name with its smallest index not used by an agent or a kept workspace, e.g.
+    fable1 fable2 astra1.  A preset name ending in a digit gets a hyphen, gpt5-1."""
     taken = set(os.listdir(os.path.join(store.dir, 'agents')))
-    names, i = [], 1
-    while len(names) < n:
-        if f'a{i}' not in taken:
-            names.append(f'a{i}')
-        i += 1
+    names = []
+    for p in presets:
+        stem, i = p + '-' * p[-1].isdigit(), 1
+        while f'{stem}{i}' in taken or os.path.exists(store.workspace(f'{stem}{i}')):
+            i += 1
+        taken.add(f'{stem}{i}')
+        names.append(f'{stem}{i}')
     return names
 
 
@@ -173,9 +181,9 @@ def overrides(conf, prefix=''):
 
 def command(store, rec, headless=False, resume=None):
     """argv of the agent's CLI, without the prompt.  The CLI config comes from rec['config'] if present (a launch),
-    else from the agent's files (a loop round).  resume: None for the first round; for later rounds True
-    (Claude: --continue, which picks the newest conversation in the workspace) or a Codex thread or agy
-    conversation id.  The prompt goes after the returned argv (for agy, as the value of its last flag)."""
+    else from the agent's files.  resume: None for a new conversation; else True (Claude and agy: --continue, the
+    newest conversation in the workspace) or a Codex thread or agy conversation id.  An interactive Codex resume
+    needs the id.  The prompt goes after the returned argv (for agy, as the value of its last flag)."""
     d = adir(store, rec['name'])
     if rec['cli'] in ('claude', 'agy'):
         cmd = [rec['cli']] + (['--mcp-config', os.path.join(d, 'mcp.json')] if rec['cli'] == 'claude' else [])
@@ -184,12 +192,11 @@ def command(store, rec, headless=False, resume=None):
             cmd += ['--settings', s]
         cmd += rec['args']
         if rec['cli'] == 'agy':
-            if not headless:
-                return cmd + ['-i']
-            return cmd + ['--output-format', 'stream-json'] + (
-                ['--conversation', resume] if isinstance(resume, str) else ['--continue'] if resume else []) + ['-p']
-        return cmd + (['-p', '--output-format', 'stream-json', '--verbose'] + (['--continue'] if resume else [])
-                      if headless else [])
+            return cmd + (['--output-format', 'stream-json'] if headless else []) + (
+                ['--conversation', resume] if isinstance(resume, str) else ['--continue'] if resume else []) + (
+                ['-p'] if headless else ['-i'])
+        return cmd + (['-p', '--output-format', 'stream-json', '--verbose'] if headless else []) + (
+            ['--continue'] if resume else [])
     if 'config' in rec:
         conf = rec['config']
     elif os.path.exists(c := os.path.join(d, 'config.toml')):
@@ -201,22 +208,36 @@ def command(store, rec, headless=False, resume=None):
     opts += overrides({'mcp_servers': {'scalemas': dict(server(store, rec), tool_timeout_sec=TOOL_TIMEOUT)}})
     opts += rec['args']
     if not headless:
-        return ['codex'] + opts
+        return ['codex'] + (['resume'] + opts + [resume] if resume else opts)
     if resume:
         return ['codex', 'exec', 'resume'] + opts + ['--json', '--skip-git-repo-check'] + (
             ['--last'] if resume is True else [resume])
     return ['codex', 'exec'] + opts + ['--json', '--skip-git-repo-check']
 
 
+def codex_session(ws):
+    """Id of the newest Codex session started in directory ws, from Codex's session files."""
+    files = glob.glob(os.path.join(os.environ.get('CODEX_HOME') or os.path.expanduser('~/.codex'), 'sessions',
+                                   '*', '*', '*', 'rollout-*.jsonl'))
+    for f in sorted(files, key=os.path.getmtime, reverse=True):
+        with open(f) as fh:
+            try:
+                meta = json.loads(fh.readline())['payload']
+            except (ValueError, KeyError):
+                continue
+        if meta.get('cwd') == ws:
+            return meta['id']
+
+
 def windows(store):
-    r = subprocess.run(['tmux', 'list-windows', '-t', '=' + session(store), '-F', '#{window_name}'],
+    r = subprocess.run([*TMUX, 'list-windows', '-t', '=' + session(store), '-F', '#{window_name}'],
                        capture_output=True, text=True)
     return set(r.stdout.split()) if r.returncode == 0 else set()
 
 
 def launch(store, rec, dry_run=False):
-    """Start an agent in its tmux window.  rec: as for prepare.  dry_run: write nothing, return the command."""
-    name, d = rec['name'], adir(store, rec['name'])
+    """Start a new agent in its tmux window.  rec: as for prepare.  dry_run: write nothing, return the command."""
+    name = rec['name']
     if name in windows(store):
         raise Reject(f'{name} is already running (tmux window {session(store)}:{name}).')
     rec = dict(rec, started=time.strftime('%Y-%m-%d %H:%M'), mode=rec.get('mode') or 'interactive')
@@ -224,6 +245,48 @@ def launch(store, rec, dry_run=False):
         render_prompt(store, name, rec)          # validates GOAL.md and the workspace
     else:
         prepare(store, rec)
+    return start(store, rec, dry_run=dry_run)
+
+
+def agent_names(store):
+    """Agents with a launch record, fable2 before fable10."""
+    return sorted((n for n in os.listdir(os.path.join(store.dir, 'agents'))
+                   if os.path.exists(os.path.join(adir(store, n), 'agent.json'))),
+                  key=lambda n: [int(x) if x.isdigit() else x for x in re.split(r'(\d+)', n)])
+
+
+def stopped(store, name):
+    """Whether `scalemas stop` marked the agent, which `resume --all` then leaves alone."""
+    return os.path.exists(os.path.join(adir(store, name), 'STOP'))
+
+
+def resumable(store):
+    """Agents that `resume --all` restarts: not stopped, and with no window or an exited CLI."""
+    live = windows(store)
+    return [n for n in agent_names(store) if not stopped(store, n)
+            and (n not in live or os.path.exists(os.path.join(adir(store, n), 'exit_status')))]
+
+
+def resume(store, name):
+    """Restart an agent in its conversation, in a new window: an interactive agent's CLI reopens the conversation
+    with the prompt "continue"; a loop agent goes on with its next round."""
+    rec, d = record(store, name), adir(store, name)
+    if name in windows(store):
+        if not os.path.exists(os.path.join(d, 'exit_status')):
+            raise Reject(f'{name} is running.')
+        subprocess.run([*TMUX, 'kill-window', '-t', target(store, name)], capture_output=True)
+    conv = True
+    if rec['cli'] == 'codex' and rec['mode'] != 'loop':
+        conv = codex_session(store.workspace(name))
+        if not conv:
+            raise Reject(f'{name}: no Codex session found for {store.workspace(name)}.')
+    return start(store, rec, conv)
+
+
+def start(store, rec, resume=None, dry_run=False):
+    """Run the agent's CLI (or its loop) in a new window, the session's first window starting the session."""
+    name, d = rec['name'], adir(store, rec['name'])
+    if not dry_run:
         for f in ('STOP', 'exit_status', 'waiting'):
             if os.path.exists(p := os.path.join(d, f)):
                 os.remove(p)
@@ -233,17 +296,20 @@ def launch(store, rec, dry_run=False):
         sh += f'export MCP_TOOL_TIMEOUT={TOOL_TIMEOUT * 1000}; '
     if rec['mode'] == 'loop':
         sh += shlex.join([BIN, '--project', store.root, '_loop', name])
+    elif resume:
+        sh += shlex.join(command(store, rec, resume=resume) + ['continue'])
     else:
         sh += shlex.join(command(store, rec)) + f' "$(cat {q(os.path.join(d, "prompt.md"))})"'
     sh += f'; echo $? > {q(os.path.join(d, "exit_status"))}; echo "[agent exited]"; exec bash'  # keep the window and any error
     s, ws = session(store), store.workspace(name)
-    exists = subprocess.run(['tmux', 'has-session', '-t', '=' + s], capture_output=True).returncode == 0
-    argv = (['tmux', 'new-window', '-d', '-t', f'={s}:'] if exists else ['tmux', 'new-session', '-d', '-s', s]) + [
+    exists = subprocess.run([*TMUX, 'has-session', '-t', '=' + s], capture_output=True).returncode == 0
+    argv = TMUX + (['new-window', '-d', '-t', f'={s}:'] if exists else ['new-session', '-d', '-s', s]) + [
         '-n', name, '-c', ws, sh]
     if dry_run:
         return shlex.join(argv)
     subprocess.run(argv, check=True)
-    return f'started {name} in tmux window {s}:{name}: {rec["preset"]} ({rec["mode"]}), workspace {store.disp(ws)}'
+    return (f'{"resumed" if resume else "started"} {name} in window {s}:{name} of tmux -L scalemas: '
+            f'{rec["preset"]} ({rec["mode"]}), workspace {store.disp(ws)}')
 
 
 def run_loop(store, name):
@@ -296,11 +362,27 @@ def waiting(store, name):
 
 
 def stop(store, name, now=False):
+    """Mark the agent stopped and end it: a loop agent after its current round unless now, others at once."""
+    if not os.path.isdir(adir(store, name)):
+        raise Reject(f'There is no agent {name}.')
+    open(os.path.join(adir(store, name), 'STOP'), 'w').close()     # also ends a loop
+    if name not in windows(store):
+        return f'{name}: marked stopped (it was not running)'
     if record(store, name).get('mode') == 'loop' and not now:
-        open(os.path.join(adir(store, name), 'STOP'), 'w').close()
         return f'{name}: will stop after its current round'
-    subprocess.run(['tmux', 'kill-window', '-t', target(store, name)], capture_output=True)
+    subprocess.run([*TMUX, 'kill-window', '-t', target(store, name)], capture_output=True)
     return f'{name}: stopped'
+
+
+def remove(store, name):
+    """Stop the agent and delete its files under .substrate/agents, so that ps and resume no longer know it.  Its
+    workspace stays."""
+    d = adir(store, name)
+    if not os.path.isdir(d):
+        raise Reject(f'There is no agent {name}.')
+    subprocess.run([*TMUX, 'kill-window', '-t', target(store, name)], capture_output=True)
+    shutil.rmtree(d)
+    return f'{name}: removed; its workspace {store.disp(store.workspace(name))} is kept'
 
 
 def tell(store, name, text):
@@ -311,19 +393,28 @@ def tell(store, name, text):
             f.write(text.strip() + '\n')
         return f'{name}: ' + ('delivered to its waiting search' if waiting(store, name) else 'queued for its next round')
     t = target(store, name)
-    subprocess.run(['tmux', 'send-keys', '-t', t, '-l', text], check=True)
+    subprocess.run([*TMUX, 'send-keys', '-t', t, '-l', text], check=True)
     time.sleep(0.5)
-    subprocess.run(['tmux', 'send-keys', '-t', t, 'Enter'], check=True)
+    subprocess.run([*TMUX, 'send-keys', '-t', t, 'Enter'], check=True)
     return f'{name}: typed into its window'
 
 
 def attach(store, args):
-    """Replace this process with tmux attached to the project's session (switched to, inside tmux); a leading
-    agent name selects its window, other arguments go to tmux."""
+    """Replace this process with a tmux client of the project's session; inside another server's pane, a nested
+    one.  args: [NAME] [OPTIONS]; NAME selects the agent's window.  tmux's own options that matter for a client,
+    -C/-CC, -u, -2, -v and -T FEATURES, go before its command; the others are attach-session's, such as -r
+    (read-only) or -d (detach other clients), and go after it."""
     t = '=' + session(store)
     if args and not args[0].startswith('-'):
         t = target(store, args.pop(0))
-    os.execvp('tmux', ['tmux', 'switch-client' if os.environ.get('TMUX') else 'attach-session', '-t', t] + args)
+    opts, flags = [], []
+    while args:
+        a = args.pop(0)
+        if re.fullmatch(r'-[2Cuv]+|-T.*', a):
+            opts += [a] + ([args.pop(0)] if a == '-T' and args else [])
+        else:
+            flags.append(a)
+    os.execvp('tmux', [*TMUX, *opts, 'attach-session', '-t', t, *flags])
 
 
 def ps(store):
@@ -333,27 +424,24 @@ def ps(store):
         by[m['author']] = by.get(m['author'], 0) + 1
         last[m['author']] = m['time']
     rows, live = [], windows(store)
-    for name in sorted(os.listdir(os.path.join(store.dir, 'agents')), key=lambda n: (len(n), n)):
-        try:
-            rec = record(store, name)
-        except FileNotFoundError:
-            continue
-        state = 'running' if name in live else 'stopped'
+    for name in agent_names(store):
+        rec = record(store, name)
+        state = 'running' if name in live else 'stopped' if stopped(store, name) else 'interrupted'
         if state == 'running' and os.path.exists(f := os.path.join(adir(store, name), 'exit_status')):
             with open(f) as fh:
                 state = f'exited {fh.read().strip()}, shell open'
         elif state == 'running' and waiting(store, name):
             state = 'running, waiting'
-        rows.append(f'{name:<5} {rec["preset"]:<10} {rec["model"]:<20} {rec["mode"]:<11} {state:<20} '
-                    f'round {rec.get("round", "-"):<4} msgs {by.get(name, 0):<4} last {last.get(name, "-")}  '
-                    f'started {rec["started"]}')
-    return '\n'.join(rows) or 'no agents'
+        rows.append([name, rec['preset'], rec['model'], rec['mode'], state, f'round {rec.get("round", "-")}',
+                     f'msgs {by.get(name, 0)}', f'last {last.get(name, "-")}', f'started {rec["started"]}'])
+    width = [max(len(r[i]) for r in rows) for i in range(len(rows[0]))] if rows else []
+    return '\n'.join('  '.join(c.ljust(w) for c, w in zip(r, width)).rstrip() for r in rows) or 'no agents'
 
 
 def log(store, name, n=30):
     """The agent's recent activity: the tmux window for interactive agents, parsed JSON events for loop agents."""
     if record(store, name).get('mode') != 'loop':
-        return subprocess.run(['tmux', 'capture-pane', '-p', '-S', f'-{n * 4}', '-t', target(store, name)],
+        return subprocess.run([*TMUX, 'capture-pane', '-p', '-S', f'-{n * 4}', '-t', target(store, name)],
                               capture_output=True, text=True).stdout
     out = []
     with open(os.path.join(adir(store, name), 'log.jsonl'), errors='replace') as f:

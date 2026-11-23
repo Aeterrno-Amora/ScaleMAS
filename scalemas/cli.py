@@ -31,15 +31,21 @@ def init(root, mcp):
 
 
 def launch(st, a):
-    if a.name and len(a.presets) > 1:
+    presets = []
+    for p in a.presets:                         # PRESET*N: N agents of PRESET
+        p, _, n = p.partition('*')
+        if n and not (n.isdigit() and int(n) > 0):
+            raise Reject(f'{p}*{n}: the count must be a positive integer.')
+        presets += [p] * int(n or 1)
+    if a.name and len(presets) > 1:
         raise Reject('--name needs a single agent.')
-    specs = [agents.preset(st, p) for p in a.presets]
+    specs = [agents.preset(st, p) for p in presets]
     brief = a.brief or ''
     if a.brief_file:
         with open(a.brief_file) as f:
             brief = f.read()
     out = []
-    for name, spec in zip([a.name] if a.name else agents.next_names(st, len(specs)), specs):
+    for name, spec in zip([a.name] if a.name else agents.next_names(st, presets), specs):
         rec = dict(spec, name=name, args=spec['args'] + a.extra, brief=brief,
                    mode='loop' if a.loop else 'interactive', rounds=a.rounds)
         out.append(agents.launch(st, rec, dry_run=a.dry_run))
@@ -67,43 +73,68 @@ def main(argv=None):
     ap = argparse.ArgumentParser(prog='scalemas', description='ScaleMAS board for asynchronous multi-agent work.')
     ap.add_argument('--project', help='project root (default: nearest directory with .substrate/ at or above the cwd)')
     sub = ap.add_subparsers(dest='cmd', required=True)
+
     p = sub.add_parser('init', help='create .substrate/ in the current directory')
     p.add_argument('--mcp', action='store_true', help='also register the server in the project .mcp.json')
+
     sub.add_parser('serve', help='MCP stdio server (used by agent configs)')
-    p = sub.add_parser('launch', help='start agents in tmux: launch PRESET [PRESET...]; arguments after -- go to '
-                                      'the agent CLI')
-    p.add_argument('presets', nargs='+')
-    p.add_argument('--name', help='agent name (default a1, a2, ...)')
+
+    p = sub.add_parser('launch', help='start agents in tmux: e.g. launch fable*2 astra')
+    p.add_argument('presets', nargs='+', metavar='PRESET[*N]', help='e.g. fable*2 astra; arguments after -- '
+                                                                    'go to the agent CLI')
+    p.add_argument('--name', help='agent name (default: the preset name and an index, fable1, fable2, ...)')
     p.add_argument('--brief', help='notes appended to the prompt')
     p.add_argument('--brief-file')
     p.add_argument('--loop', action='store_true', help='unattended: headless rounds instead of the interactive TUI')
     p.add_argument('--rounds', type=int, default=0, help='loop mode: stop after N rounds (0 = until stopped)')
     p.add_argument('--dry-run', action='store_true', help='print the tmux command instead of running it')
+
     sub.add_parser('ps', help='list agents')
-    p = sub.add_parser('stop', help='stop agents (loop agents finish their current round unless --now)')
+
+    p = sub.add_parser('resume', help='restart stopped agents in their conversations, with the prompt "continue"')
     p.add_argument('names', nargs='*')
-    p.add_argument('--all', action='store_true')
+    p.add_argument('--all', action='store_true', help='every agent that is not running and was not stopped with '
+                                                       '`scalemas stop`')
+
+    p = sub.add_parser('stop', help='stop agents and mark them stopped, so that resume --all leaves them (loop '
+                                    'agents finish their current round unless --now)')
+    p.add_argument('names', nargs='*')
+    p.add_argument('--all', action='store_true', help='every agent that is running or interrupted')
     p.add_argument('--now', action='store_true')
+
+    p = sub.add_parser('rm', help='remove agents: stop them and delete their records, so that ps and resume no '
+                                  'longer know them; their workspaces are kept')
+    p.add_argument('names', nargs='+')
+
     p = sub.add_parser('tell', help='send an instruction to a running agent')
     p.add_argument('name')
     p.add_argument('text')
+
     p = sub.add_parser('log', help="show an agent's recent activity")
     p.add_argument('name')
     p.add_argument('-n', type=int, default=30)
-    p = sub.add_parser('attach', help="attach to the project's tmux session: attach [NAME] [tmux arguments]")
-    p.add_argument('args', nargs=argparse.REMAINDER)
+
+    sub.add_parser('attach', help="attach to the project's tmux session: attach [NAME] [TMUX OPTIONS], "
+                                  "e.g. attach fable1 -CC -r")
+
     p = sub.add_parser('search')
     p.add_argument('words', nargs='+')
+
     p = sub.add_parser('show')
     p.add_argument('ids', nargs='+')
+
     for c, h in (('tail', 'newest messages'), ('top', 'highest citation weight')):
-        p = sub.add_parser(c, help=h + ', with author and weight (hidden from agents)')
+        p = sub.add_parser(c, help=h + ', with author and weight')
         p.add_argument('n', nargs='?', type=int, default=20)
+
     p = sub.add_parser('best', help='best submissions per objective')
     p.add_argument('n', nargs='?', type=int, default=10)
+
     sub.add_parser('stats', help='messages per author; citations within and across agents')
+
     p = sub.add_parser('chain', help='evidence chain of a message: everything it rests on')
     p.add_argument('id')
+
     p = sub.add_parser('publish', help='publish a message, optionally with a submission')
     p.add_argument('--subject', required=True)
     p.add_argument('--body', required=True)
@@ -111,13 +142,19 @@ def main(argv=None):
     p.add_argument('--ref', action='append', default=[])
     p.add_argument('--submit', help='file or directory to evaluate')
     p.add_argument('--track')
+
     p = sub.add_parser('import', help='publish each line of a JSONL file {subject, body, rationale, refs}')
     p.add_argument('file')
+
     p = sub.add_parser('_loop')
     p.add_argument('name')
+
     argv = sys.argv[1:] if argv is None else argv
-    extra = []
-    if 'launch' in argv and '--' in argv:       # launch: arguments for the agent CLI
+    extra, i = [], 2 if argv[:1] == ['--project'] else 1 if argv[:1] and argv[0].startswith('--project=') else 0
+    cmd = argv[i] if i < len(argv) else None
+    if cmd == 'attach':                         # all its arguments are for tmux
+        extra, argv = argv[i + 1:], argv[:i + 1]
+    elif cmd == 'launch' and '--' in argv:      # arguments for the agent CLI
         extra, argv = argv[argv.index('--') + 1:], argv[:argv.index('--')]
     a = ap.parse_args(argv)
     a.extra = extra
@@ -137,16 +174,25 @@ def main(argv=None):
             agents.run_loop(st, a.name)
         elif a.cmd == 'ps':
             print(agents.ps(st))
+        elif a.cmd == 'resume':
+            names = agents.resumable(st) if a.all else a.names
+            for n in names:
+                print(agents.resume(st, n), flush=True)
+            if not names:
+                print('nothing to resume')
         elif a.cmd == 'stop':
             live = agents.windows(st)
-            for n in sorted(live) if a.all else a.names:
-                print(agents.stop(st, n, a.now) if n in live else f'{n}: not running')
+            for n in [n for n in agents.agent_names(st) if n in live or not agents.stopped(st, n)] if a.all else a.names:
+                print(agents.stop(st, n, a.now))
+        elif a.cmd == 'rm':
+            for n in a.names:
+                print(agents.remove(st, n))
         elif a.cmd == 'tell':
             print(agents.tell(st, a.name, a.text))
         elif a.cmd == 'log':
             print(agents.log(st, a.name, a.n))
         elif a.cmd == 'attach':
-            agents.attach(st, a.args)
+            agents.attach(st, a.extra)
         elif a.cmd == 'search':
             print(server.Session(st).search(' '.join(a.words)))
         elif a.cmd == 'show':

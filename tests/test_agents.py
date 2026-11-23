@@ -173,7 +173,7 @@ class Fakes(unittest.TestCase):
         agents.PAUSE = 0
 
     def tearDown(self):
-        subprocess.run(['tmux', 'kill-server'], capture_output=True)
+        subprocess.run([*agents.TMUX, 'kill-server'], capture_output=True)
         os.environ.clear()
         os.environ.update(self.env)
 
@@ -191,25 +191,72 @@ class Windows(Fakes):
     def test_launch_tell_ps_stop(self):
         os.environ['FAKE_TUI'] = '1'
         st = tool_project(agents_yaml=PRESETS)
-        self.assertIn('started a1 in tmux window smas-', agents.launch(st, rec(st, 'fable', 'a1')))
-        agents.launch(st, rec(st, 'astra', 'a2'))
-        agents.launch(st, rec(st, 'carbon', 'a3'))
-        self.assertEqual(agents.windows(st), {'a1', 'a2', 'a3'})
-        calls = sorted(self.logged(3), key=lambda c: c['agent'])
-        self.assertTrue(calls[0]['argv'][-1].startswith('You are `a1`'))
-        self.assertEqual(calls[0]['timeout'], str(agents.TOOL_TIMEOUT * 1000))
-        self.assertEqual(calls[0]['cwd'], os.path.join(st.root, 'w', 'a1'))
-        self.assertEqual((calls[1]['agent'], calls[1]['proxy']), ('a2', 'socks5h://127.0.0.1:1080'))
-        self.assertEqual(calls[2]['argv'][-2], '-i')
-        self.assertTrue(calls[2]['argv'][-1].startswith('You are `a3`'))
-        with self.assertRaisesRegex(Exception, 'a1 is already running'):
-            agents.launch(st, rec(st, 'fable', 'a1'))
-        self.assertEqual(agents.tell(st, 'a1', 'Look at primes.'), 'a1: typed into its window')
+        names = agents.next_names(st, ['fable', 'astra', 'carbon'])
+        self.assertEqual(names, ['fable1', 'astra1', 'carbon1'])
+        self.assertIn('started fable1 in window smas-', agents.launch(st, rec(st, 'fable', 'fable1')))
+        agents.launch(st, rec(st, 'astra', 'astra1'))
+        agents.launch(st, rec(st, 'carbon', 'carbon1'))
+        self.assertEqual(agents.windows(st), set(names))
+        astra, carbon, fable = sorted(self.logged(3), key=lambda c: c['agent'])
+        self.assertTrue(fable['argv'][-1].startswith('You are `fable1`'))
+        self.assertEqual(fable['timeout'], str(agents.TOOL_TIMEOUT * 1000))
+        self.assertEqual(fable['cwd'], os.path.join(st.root, 'w', 'fable1'))
+        self.assertEqual((astra['agent'], astra['proxy']), ('astra1', 'socks5h://127.0.0.1:1080'))
+        self.assertEqual(carbon['argv'][-2], '-i')
+        self.assertTrue(carbon['argv'][-1].startswith('You are `carbon1`'))
+        with self.assertRaisesRegex(Exception, 'fable1 is already running'):
+            agents.launch(st, rec(st, 'fable', 'fable1'))
+        self.assertEqual(agents.tell(st, 'fable1', 'Look at primes.'), 'fable1: typed into its window')
         self.assertIn({'typed': 'Look at primes.'}, self.logged(4))
-        self.assertRegex(agents.ps(st), r'a1 +fable +fable +interactive +running')
-        agents.stop(st, 'a1')
-        self.assertEqual(agents.windows(st), {'a2', 'a3'})
-        self.assertRegex(agents.ps(st), r'a1 .* stopped')
+        self.assertRegex(agents.ps(st), r'fable1 +fable +fable +interactive +running')
+        agents.stop(st, 'fable1')
+        self.assertEqual(agents.windows(st), {'astra1', 'carbon1'})
+        self.assertRegex(agents.ps(st), r'fable1 .* stopped')
+        self.assertEqual(agents.next_names(st, ['fable', 'fable']), ['fable2', 'fable3'])
+
+        # The tmux server dies with the agents; Codex had recorded astra1's session.
+        os.environ['CODEX_HOME'] = home = tempfile.mkdtemp()
+        os.makedirs(day := os.path.join(home, 'sessions', '2026', '11', '21'))
+        write(os.path.join(day, 'rollout-x.jsonl'), json.dumps(dict(
+            type='session_meta', payload=dict(id='S-7', cwd=os.path.join(st.root, 'w', 'astra1')))) + '\n')
+        subprocess.run([*agents.TMUX, 'kill-server'], check=True)
+        self.assertRegex(agents.ps(st), r'astra1 .* interrupted')
+        self.assertRegex(agents.ps(st), r'fable1 .* stopped')
+        self.assertEqual(agents.resumable(st), ['astra1', 'carbon1'])
+        self.assertEqual(agents.stop(st, 'carbon1'), 'carbon1: marked stopped (it was not running)')
+        self.assertRegex(agents.ps(st), r'carbon1 .* stopped')
+        self.assertEqual(agents.resumable(st), ['astra1'])
+        os.remove(self.calls)
+        self.assertIn('resumed astra1 in window', agents.resume(st, 'astra1'))
+        agents.resume(st, 'carbon1')
+        agents.resume(st, 'fable1')
+        astra, carbon, fable = sorted(self.logged(3), key=lambda c: c['agent'])
+        self.assertEqual((astra['argv'][0], astra['argv'][-2:]), ('resume', ['S-7', 'continue']))
+        self.assertIn('model="gpt-6.2-astra"', astra['argv'])
+        self.assertEqual(carbon['argv'][-3:], ['--continue', '-i', 'continue'])
+        self.assertEqual(fable['argv'][-2:], ['--continue', 'continue'])
+        self.assertEqual(fable['cwd'], os.path.join(st.root, 'w', 'fable1'))
+        self.assertEqual(agents.resumable(st), [])
+        with self.assertRaisesRegex(Exception, 'astra1 is running'):
+            agents.resume(st, 'astra1')
+        self.assertEqual(agents.remove(st, 'astra1'), 'astra1: removed; its workspace w/astra1 is kept')
+        self.assertEqual(agents.windows(st), {'carbon1', 'fable1'})
+        self.assertNotIn('astra1', agents.ps(st))
+        self.assertTrue(os.path.isdir(os.path.join(st.root, 'w', 'astra1')))
+        self.assertEqual(agents.next_names(st, ['astra']), ['astra2'])
+
+    def test_attach_sorts_tmux_options_from_attach_flags(self):
+        st = tool_project()
+        write(fake := os.path.join(self.bindir, 'tmux'), FAKE)     # logs the argv it is run with
+        os.chmod(fake, 0o755)
+        s = agents.session(st)
+        for args, want in [(['-CC'], ['-L', 'scalemas', '-CC', 'attach-session', '-t', f'={s}']),
+                           (['fable1', '-r', '-CC', '-T', 'RGB', '-f', 'ignore-size'],
+                            ['-L', 'scalemas', '-CC', '-T', 'RGB', 'attach-session', '-t', f'={s}:=fable1', '-r', '-f',
+                             'ignore-size'])]:
+            subprocess.run([agents.BIN, '--project', st.root, 'attach', *args], check=True, capture_output=True)
+            self.assertEqual(self.logged(1)[-1]['argv'], want)
+            os.remove(self.calls)
 
 
 class Loop(Fakes):
