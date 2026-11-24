@@ -35,7 +35,7 @@ USER_CONFIG = os.path.expanduser('~/.config/scalemas/config.yaml')
 DEFAULTS = {
     'workspace': 'agents/{name}',
     'search': {'k': 8, 'alpha': 0.3, 'decay': 0.99, 'k1': 1.5, 'b': 0.75, 'reshow_minutes': 60, 'wait_hours': 24},
-    'messages': {'subject_chars': 400, 'body_chars': 4000, 'rationale_chars': 1200, 'max_refs': 32},
+    'message': {'subject_chars': 400, 'body_chars': 4000, 'rationale_chars': 1200, 'max_refs': 32},
     'evaluator': {},
     'agents': {'claude': {'cli': 'claude'}, 'codex': {'cli': 'codex'}, 'agy': {'cli': 'agy'}},
 }
@@ -281,7 +281,7 @@ class Store:
     # -- writing -------------------------------------------------------------------------
     def check(self, subject, body, rationale, refs):
         """Normalized (subject, body, rationale, refs), or Reject."""
-        lim = self.cfg['messages']
+        lim = self.cfg['message']
         subject, body, rationale = (str(x or '').strip() for x in (subject, body, rationale))
         if not subject or not body:
             raise Reject('subject and body must be non-empty.')

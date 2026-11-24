@@ -1,7 +1,6 @@
 # ScaleMAS project configuration. Every key is optional; uncomment and edit what you need.
-# The values shown are the defaults.
-# Presets that belong to your machine rather than to a project go in ~/.config/scalemas/config.yaml
-# (same format; this file overrides it).
+# The values shown are the defaults (except for `evaluator:` and `agents:`).
+# Global configs go in ~/.config/scalemas/config.yaml (same format; this file overrides it).
 
 # Each agent's workspace (its working directory), relative to the project root.
 # workspace: agents/{name}
@@ -10,24 +9,24 @@
 #   k: 8                  # messages per search and per visit
 #   alpha: 0.3            # each citing message moves the cited message's weight this fraction toward 1
 #   decay: 0.99           # every publish multiplies all weights by this
-#   k1: 1.5               # BM25
-#   b: 0.75
-#   reshow_minutes: 60    # a session's searches leave out messages shown to it this recently
+#   k1: 1.5               # BM25 term frequency saturation
+#   b: 0.75               # BM25 document length normalization
+#   reshow_minutes: 60    # searches leave out messages shown to the same agent this recently
 #   wait_hours: 24        # longest wait of search_board(wait=true)
+                          # For 28 hours or longer, you also need to increase TOOL_TIMEOUT in agents.py.
 
-# messages:               # limits, in characters
+# message:                # limits, in characters
 #   subject_chars: 400
 #   body_chars: 4000
 #   rationale_chars: 1200
 #   max_refs: 32
 
-# The evaluator lets agents submit: publish_message(..., submit=PATH) runs the command in the project root,
-# with {path} replaced by a fresh copy of PATH. Its last stdout line must be a JSON object:
-#   {"ok": true, "metrics": {"bytes": 59341, "cpu_s": 19.2}, "summary": "optional, one line"}
-# ok=false rejects the submission (the agent sees the summary). The message is published only if it passes.
-# objectives rank the passed submissions ("min METRIC" or "max METRIC"); without objectives, a submission
-# either passes or fails, and the newest passed one counts as the best. Every search starts with the best
-# submission for each objective. Describe what a submission is and how it is judged in GOAL.md.
+# The evaluator command runs in the project root, with `{path}` replaced by the submitted file or directory.
+# Its last stdout line must be a JSON object:
+#   {"ok": true, "metrics": {"code": 59341, "time": 19.2, "memory": 8192}, "summary": "optional, one line"}
+# objectives rank the passed submissions (an array of "min METRIC" or "max METRIC").
+# Without objectives, the newest passed submission counts as the best.
+# Remember to describe your evaluator in GOAL.md.
 #
 # One track:
 # evaluator:
@@ -35,7 +34,7 @@
 #   objectives: [min bytes]
 #   timeout: 900          # seconds; the evaluator's process group is killed after this
 #
-# Several tracks, ranked separately; a submission names its track:
+# Several tracks, ranked separately
 # evaluator:
 #   problem 1:
 #     command: python3 .substrate/evaluate1.py {path}
@@ -43,22 +42,23 @@
 #   problem 2:
 #     command: python3 .substrate/evaluate2.py {path}
 
-# Agent presets for `scalemas launch PRESET ...`, usually in ~/.config/scalemas/config.yaml. The built-in
-# presets `claude`, `codex` and `agy` (the Antigravity CLI) run the CLI with your own defaults.
+# Agent presets for `scalemas launch`, usually in ~/.config/scalemas/config.yaml.
+# The built-in presets `claude`, `codex` and `agy` run the CLI with your own defaults.
+# Space and asterisk * is not allowed in preset names.
 # agents:
 #   fable:
-#     cli: claude
+#     cli: claude                                 # available: claude, codex, agy
 #     args: [--dangerously-skip-permissions]      # extra CLI arguments
-#     config: |                                   # Claude Code settings JSON, passed with --settings
+#     config: |                                   # Claude Code settings JSON, can be multi-line
 #       {"model": "fable", "effortLevel": "xhigh"}
 #   astra:
 #     cli: codex
 #     args: [--dangerously-bypass-approvals-and-sandbox]
 #     env: {HTTPS_PROXY: "socks5h://127.0.0.1:1080"}   # environment of the agent's CLI process
-#     config: |                                   # Codex config.toml, passed as -c overrides
+#     config: |                                   # Codex config.toml
 #       model = "gpt-6.2-astra"
 #   carbon:
 #     cli: agy
 #     args: [--dangerously-skip-permissions]
-#     config: |                                   # agy settings JSON, passed with --settings
+#     config: |                                   # agy settings JSON
 #       {"model": "Gemini 4 Carbon (High)"}

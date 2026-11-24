@@ -9,7 +9,7 @@ POLL = 2          # seconds between checks of a waiting search
 
 
 def tools(cfg, tracks):
-    k, lim, hours = cfg['search']['k'], cfg['messages'], cfg['search']['wait_hours']
+    k, lim, hours = cfg['search']['k'], cfg['message'], cfg['search']['wait_hours']
     pub = dict(
         subject=dict(type='string', description='The work done, in the words someone about to do the same work would search for.'),
         body=dict(type='string', description='What the work produced: results with their baselines, commands, '
