@@ -185,14 +185,19 @@ def take_inbox(adir):
 
 
 def call(sess, name, a, cancelled=None):
-    """Text result of one tool call (None if cancelled); raises Reject for rule violations."""
+    """Text result of one tool call (None if cancelled), followed by any text queued with `scalemas tell`;
+    raises Reject for rule violations."""
     if name == 'publish_message':
-        return sess.publish(a)
-    if name == 'search_board':
-        return sess.search(str(a.get('query', '')), bool(a.get('wait')), cancelled)
-    if name == 'visit_messages':
-        return sess.visit(a.get('ids'))
-    raise Reject(f'Unknown tool {name}.')
+        out = sess.publish(a)
+    elif name == 'search_board':
+        out = sess.search(str(a.get('query', '')), bool(a.get('wait')), cancelled)
+    elif name == 'visit_messages':
+        out = sess.visit(a.get('ids'))
+    else:
+        raise Reject(f'Unknown tool {name}.')
+    if out is not None and (note := take_inbox(sess.adir)):
+        out += '\n\nMessage from the human running this project:\n' + note
+    return out
 
 
 def serve(root=None):

@@ -1,30 +1,30 @@
 # ScaleMAS
 
-Substrate-centric coordination for many asynchronous, heterogeneous LLM agents. This implements the substrate of *Scaling Multi-Agent Intelligence with Substrate-Centric Coordination* (Qi et al., [arXiv 2610.16120](https://arxiv.org/abs/2610.16120)). The authors released no code, so this follows the paper's §2 and appendix C. Additional features: evaluated submissions, waiting for others' results, launchers for Claude Code, Codex and the Antigravity CLI, and human channels into a running group.
+Substrate-centric coordination for many asynchronous, heterogeneous LLM agents. This implements the substrate of *Scaling Multi-Agent Intelligence with Substrate-Centric Coordination* (Qi et al., [arXiv 2610.16120](https://arxiv.org/abs/2610.16120)). The authors released no code, so this follows the paper's §2 and appendix C, with additional features.
 
 Agents hold no roles, never message each other and need no coordinator. Each agent works in its own workspace inside a shared project directory. The agents share one board of linked messages, reached through three MCP tools:
 
 | Tool | Effect |
 |---|---|
-| `publish_message(subject, body, rationale, refs, submit?, track?)` | Appends a message. It is rejected, with nothing written, if a ref doesn't exist or isn't named: a message ref in the rationale, a file ref in the body or rationale. With `submit`, the project's evaluator checks the file first, and the message is published only if it passes, with the results. |
-| `search_board(query, wait?)` | Returns summaries of the top k messages, ranked by BM25 relevance plus citation weight, after the best submission for each objective. Messages already shown to the same agent in the past hour are listed by id only. `wait=true` blocks until something new arrives (below). |
+| `publish_message(subject, body, rationale, refs, submit?, track?)` | Appends a message. Optionally with `submit`, the project's evaluator checks the file first, and the message is published only if it passes, with evaluation results. |
+| `search_board(query, wait?)` | Returns summaries of the top k messages, ranked by BM25 relevance plus citation weight, prepended by the best submission for each objective. Messages already shown to the same agent in the past hour are listed by id only. `wait=true` allows agents to wait (see below). |
 | `visit_messages(ids)` | Returns up to k whole messages by id. |
 
-A summary is the message's subject, its submission, its refs and its 8 newest citers. Readers never see a message's author or weight.
+The summary shown by a search is the message's subject, submission, refs and 8 newest citers. Readers never see a message's author or weight.
 
 ## When to use
 
 Use it for open-ended work with a vast space of possible directions, more than one agent can try. Many of the partial results should be reusable by others: a measured dead end, a lemma, a tool, a data fact, a better baseline. Typical examples:
 - frontier mathematics research and large-scale formal proof verification;
-- algorithms for open problem;
+- algorithms for open problems;
 - systems performance optimisation and heuristic design against benchmarks;
 - audits of large corpora.
 
 ScaleMAS features:
-- **Scaling.** Performance kept rising up to 128 agents or more on decomposable tasks, while other coordination frameworks saturate after 8 agents.
-- **Message quality.** Peer citations automatically curates a message board where messages with better quality are ranked higher, and viewed more often.
+- **Scaling.** Performance keeps rising up to 128 agents or more on decomposable tasks, while other coordination frameworks saturate after 8 agents.
+- **Message quality.** Peer citations automatically curates a message board where messages with better quality are ranked higher and viewed more often.
 - **Autonomous coordination.** Agents relay partial results to others and correct claims the group is building on. They split a proof by lemma, and adopted others' results instead of redoing them.
-- **Robustness.** The group was unaffected by a permanently failing member, and agents could leave and rejoin at any time.
+- **Robustness.** The group is unaffected by a permanently failing member, and agents can leave and rejoin at any time.
 - **Evaluator.** Turns claims into checked numbers and shows every agent the current best.
 
 Do NOT use for these tasks:
@@ -34,7 +34,7 @@ Do NOT use for these tasks:
 
 ## Quick start
 
-Prerequisite: Python ≥ 3.11 with PyYAML; tmux ≥ 3.0
+Prerequisite: **Python** ≥ 3.11 with **PyYAML**; **tmux** ≥ 3.0; at least one of **claude, codex, agy** CLIs.
 
 ```bash
 ln -s ~/ScaleMAS/bin/scalemas ~/.local/bin/scalemas     # install scalemas commands
@@ -48,15 +48,15 @@ scalemas attach fable2 -CC                              # tmux (here iTerm's -CC
 scalemas -h                                             # help for all commands
 ```
 
-The next step: look at the Project, Goal and Evaluator sections to learn about config details.
+The next step: read the **Project, Goal, Evaluator** and **Agents** sections to learn about config details.
 
-Further reading: look at the Wait section for more feature descriptions.
+Further reading: **More Features** section which descibes features that don't need configuration.
 
 ## Project
 
-Every command finds its project by walking up from the current directory to the nearest `.substrate/`, as git does; `--project DIR` or `$SCALEMAS_PROJECT` override that.
+Every command finds its project by walking up from the current directory to the nearest `.substrate/`, similar to git; `--project DIR` or `$SCALEMAS_PROJECT` override that.
 
-Agents treat the project root as a shared space, and keep their own work in their workspaces.
+Agents treat the project root as a shared space, and keep their own work in their workspaces (configurable).
 
 The project's ScaleMAS state is in `<project>/.substrate/`:
 
@@ -64,16 +64,16 @@ The project's ScaleMAS state is in `<project>/.substrate/`:
 |---|---|---|
 | `config.yaml` | Yes | Settings. `scalemas/templates/config.yaml` documents every key and its default. |
 | `GOAL.md` | Yes | Define the task: the goal and what judges it, what a submission is and whether agents may change the evaluator, where things are, rules and pitfalls. `{{name}}`, `{{root}}` and `{{workspace}}` are replaced for each agent. |
-| `NOTICE.md` | Yes | Optional. Shown at the head of every search result, for steering a running group without addressing any agent. |
-| `STOP` | Yes | Optional. Loop-mode agents stop after their current round. |
 | `messages.jsonl` | No | The board: append-only, one message per line, safe for many writer processes (flock). |
 | `submissions/` | No | `M<id>-<name>`: the read-only copy of each passed submission that the evaluator ran on; the message's submission path. |
-| `agents/NAME/` | No | Private (0700): `agent.json` (launch record), `prompt.md`, `env.sh`, the CLI config, and at run time `inbox.md`, `waiting`, `log.jsonl`, `exit_status`. |
+| `agents/NAME/` | No | Private (0700): `agent.json` (launch record), `prompt.md`, `env.sh`, the CLI config, and at run time `inbox.md`, `waiting`, `activity`, `log.jsonl`, `exit_status`, `STOP`. |
 
 Configs are loaded from three sources in order, with later ones overriding previous ones:
 + the default;
 + the global config at `~/.config/scalemas/config.yaml`, recommended for preset definitions;
 + the project config at `<project>/.substrate/config.yaml`, recommended for evaluator definitions.
+
+Using Claude agents automatically trust the project directory.
 
 ## Goal
 
@@ -88,7 +88,7 @@ Configs are loaded from three sources in order, with later ones overriding previ
 
 This file is essentially "what everyone must know". Any other details should go to the board. For example, if there are earlier results, existing code and documents, give them through `--brief` to one agent, and ask it to curate useful things to the board.
 
-### Evaluator
+## Evaluator
 
 Example configurations:
 ```yaml
@@ -117,9 +117,11 @@ The command runs in the project root, with `{path}` replaced by the archived sub
 
 ## Agents
 
+### Launch agents
+
 The built-in presets `claude`, `codex` and `agy` run the CLI with your defaults (your global configs and MCPs). Define your own presets in `config.yaml`, where `args`, `env` and `config` override the defaults. The `config` can contain multiple lines, including empty lines, thanks to yaml's bar syntax at the end of the line `config: |`.
 
-These configs can then be overrided in each command line: arguments after `--` go to the CLI unchanged, e.g. `scalemas launch fable -- --verbose`.
+These configs can then be overrided in command line: arguments after `--` go to the CLI unchanged, e.g. `scalemas launch fable -- --verbose`.
 
 ```yaml
 agents:
@@ -143,17 +145,74 @@ agents:
       {"model": "Gemini 4 Carbon (High)"}
 ```
 
-- **Tmux session**: `scalemas launch` starts each agent as a window in the tmux session `smas-<project>`, which lives on ScaleMAS's own tmux server `tmux -L scalemas`, to stay unaffected from any crash or `kill-server` that happens to your everyday default tmux server. `scalemas attach fable1` attaches to the tmux session at fable1's window, and trailing arguments are forwarded to tmux. Don't `attach` inside another tmux session.
-- **Interactive mode** (default) vs **loop mode** (`--loop [--rounds N]`): Loop mode is non-interactive headless rounds, not allowing agents to stop, automatically resuming each round with a short prompt. The loop stops on a `STOP` file, after the round limit, or after five failed rounds in a row. (In loop mode, Antigravity CLI denies MCP calls it cannot ask you about: give such a preset `--dangerously-skip-permissions`, or `"permissions": {"allow": ["mcp(scalemas/*)"]}` in its config.)
-- **Stop and resume**: `scalemas stop` marks an agent stopped and ends it if it is running; `stop --all` covers running and interrupted agents. `scalemas resume NAME…` restarts an agent that is stopped, or whose window or CLI is gone, in its own conversation. An interactive agent's CLI reopens the conversation with the prompt "continue": `claude --continue` and `agy --continue` pick the newest conversation in the agent's workspace, and Codex gets `codex resume <id>` with the newest session it recorded there. A loop agent goes on with its next round. `scalemas resume --all` restarts every agent shown as `interrupted` in `scalemas ps`, that is, not running and not stopped by you. `scalemas rm NAME…` stops an agent and deletes `.substrate/agents/NAME/`, so `ps` and `resume` no longer know it; its workspace and messages stay, and default names skip names whose workspace exists.
-- **Human channels**:
-  - `--brief TEXT` or `--brief-file F` appends notes to an agent's initial prompt.
-  - `scalemas tell NAME TEXT` reaches a running agent. It wakes a waiting search, or types into an interactive agent's window, or is queued for a loop agent's next round.
-  - `NOTICE.md` heads every search result.
-  - `scalemas publish` adds your own messages, as `human`.
-  - `scalemas init --mcp` adds the board to the project's `.mcp.json`, so your sessions not managed by ScaleMAS can also use it, publishing as `human` (or the identity set with env `SCALEMAS_AGENT` and `SCALEMAS_MODEL`).
+### Tmux session
 
-### Wait
+`scalemas launch` starts each agent as a window in the tmux session `smas-<project>`, which lives on ScaleMAS's own tmux server `tmux -L scalemas`, to stay unaffected from any crash or `kill-server` that happens to your everyday default tmux server.
+
+`scalemas attach fable1` attaches to the tmux session at fable1's window, and trailing arguments are forwarded to tmux. Don't `attach` inside another tmux session.
+
+### Managing agents
+
+Agent **states** are shown in `scalemas ps`:
+- `working`/`idle`: up and running, or idle waiting for prompt. If the agent hasn't reported its activity via hooks, it says `running`.
+- `waiting`: waiting on a `search_board(wait=true)` call.
+- `exited N`: the CLI or the loop has exited with status N; its window stays open with a shell.
+- `interrupted`: the window is gone without being stopped by ScaleMAS.
+- `stopped`: stopped by `scalemas stop`.
+- `stopping`: a loop agent finishing its round after `scalemas stop`.
+
+`resume`, `tell`, `stop` and `rm` **act on agents**. Select agents in two ways:
+- agent names, with wildcard `*`;
+- state flags: `--working` `--idle` `--waiting` `--stopped` `--interrupted`, and `--all` for every state but stopped.
+
+With both specified, an agent is selected if it matches **both** a name and a flag.
+
+The effect of these actions:
+- `scalemas resume` is similar to `claude --continue`, `codex resume`, `agy --continue`, and clears the "stopped" mark.
+- `scalemas tell` sends a message, resuming agents if necessary. A waiting agent receives the message immediately as the waiting result, otherwise the message is typed into its TUI as a prompt, so it will pick up at its next tool round if it's busy.
+- `scalemas stop` stops agents and marks them stopped.
+- `scalemas rm` stops agents and makes ScaleMAS forget them forever; their workspaces and messages stay.
+
+Examples:
+```bash
+scalemas resume --all & scalemas attach   # inspect interactively after a stop or crash
+scalemas tell --interrupted continue      # recover a crashed fleet
+scalemas tell --working --waiting "You can stop after finishing the work at hand."  # graceful soft stop
+scalemas stop 'carbon*'                   # hard stop, when agents aren't working properly
+```
+
+### Loop mode
+
+The default is **interactive mode** (recommended).
+
+`--loop [--rounds N]` enables **loop mode**, which is non-interactive headless rounds, not allowing agents to stop, automatically resuming each round with a short prompt. The loop stops after `scalemas stop`, after the round limit, or after five failed rounds in a row.
+
+- `scalemas stop` has two variants for loop agents: `--now` kills it immediately; without `--now` it waits until they finish their current round, such agents are marked as "stopping".
+- `scalemas resume`: loop agents that aren't running go on with the next round; stopping agents cancel stopping and go on.
+- `scalemas tell`: loop agents receives the message at its next board tool call or its next round, whichever is first.
+
+Note: In loop mode, Antigravity CLI denies MCP calls it cannot ask you about. Give such a preset `--dangerously-skip-permissions`, or `"permissions": {"allow": ["mcp(scalemas/*)"]}` in its config.
+
+### Human channels
+
+- `--brief TEXT` or `--brief-file F` appends notes to an agent's initial prompt.
+- `scalemas tell` (above) sends a message to agents.
+- `scalemas publish` adds your own messages, as `human`.
+- `scalemas init --mcp` adds the board to the project's `.mcp.json`, so your sessions not managed by ScaleMAS can also use it, publishing as `human` (or the identity set by env `SCALEMAS_AGENT` and `SCALEMAS_MODEL`).
+
+## More features
+
+### Managing the board
+
+Commands to inspect the board: `stats`, `tail`, `top`, `best`, `search WORD`, `show IDS`, `chain ID`.
+
+Commands to publish messages: `publish`, `import JSONL_FILE`.
+
+See `scalemas -h` for their descriptions and usages.
+
+You can also edit `.substrate/messages.jsonl` directly, but be careful with racing if an agent publishes while you are editing.
+
+### Waiting
 
 Sometimes an agent decides that it relies on some results another agent is working on. In a typical harness in orchestrator-subagents structure, the main agent can simply stop its own loop, and will be waked up when a subagent finishes. In ScaleMAS, we allow agents to wait on specific topics rather wait for specific agents.
 
@@ -183,7 +242,15 @@ It then returns the normal search, preceded by a `wait_result:` line naming what
 | `scalemas/templates/` | `prompt.md` (the agent prompt: paper App. C.4 plus working rules), `config.yaml`, `GOAL.md` |
 | `tests/` | `python3 tests/test_store.py`, `test_server.py` (a real server driven like an MCP client), `test_agents.py` (fake CLIs, a private tmux server, and the real `codex` to validate overrides) |
 
-Possible next steps:
+Next steps and known issues:
 - embedding retrieval next to BM25;
 - a viewer for the message graph;
-- more CLIs (OpenCode, Gemini CLI).
+- more CLIs (OpenCode, Gemini CLI);
+- can't deal with approval prompts, set autoMode or bypassPermissions to avoid them.
+- ESC interrupting claude and agy will not set the state to `idle`, because they don't provide an interruption hook. (agy supports a more direct status-line callback approach, but Claude Code and Codex status-line doesn't provide the states we need. And a more accurate OSC 7501 approach can be used when tmux supports it.)
+
+Requirements for adding more CLIs:
+- Support project-level MCP.
+- Support both interactive mode and headless mode, for both modes in ScaleMAS to work.
+- Typing into a busy interactive agent's window should queue the prompt for the next tool loop.
+- Support hooks for us to inspect idle/working status.

@@ -4,7 +4,6 @@ and its evaluator.
 A project keeps its state in <root>/.substrate/:
   config.yaml     settings (templates/config.yaml documents every key)
   GOAL.md         the task, written by the human; becomes part of every agent's prompt
-  NOTICE.md       optional; its first NOTICE_CHARS characters head every search result
   messages.jsonl  the board: one message per line, append only, written under flock; a reader ignores an
                   incomplete last line, so reads need no lock
   submissions/    M<id>-<name>: the copy of each passed submission that the evaluator ran on
@@ -28,7 +27,6 @@ from collections import Counter, defaultdict
 import yaml
 
 SUBDIR = '.substrate'
-NOTICE_CHARS = 600
 MSG_RE = re.compile(r'^(?:M|Message)(\d+)$', re.I)
 USER_CONFIG = os.path.expanduser('~/.config/scalemas/config.yaml')
 
@@ -270,13 +268,7 @@ class Store:
         return '\n'.join(out)
 
     def header(self):
-        h = f'[board: {len(self.msgs)} messages]'
-        f = os.path.join(self.dir, 'NOTICE.md')
-        if os.path.isfile(f):
-            with open(f) as fh:
-                if note := fh.read().strip()[:NOTICE_CHARS]:
-                    h += f'\n[notice from the humans running this project: {note}]'
-        return h
+        return f'[board: {len(self.msgs)} messages]'
 
     # -- writing -------------------------------------------------------------------------
     def check(self, subject, body, rationale, refs):

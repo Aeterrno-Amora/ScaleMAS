@@ -1,4 +1,4 @@
-"""Store: publish rules, citation weight and ranking, notice, evaluator and submissions, project discovery."""
+"""Store: publish rules, citation weight and ranking, evaluator and submissions, project discovery."""
 import os, stat, sys, tempfile, time, unittest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -87,10 +87,6 @@ class Rules(unittest.TestCase):
         self.assertEqual(st.rank('date kernel mutation')[:2], [1, 0])     # closer: the cited message wins
         self.assertEqual(st.rank('unrelated words entirely'), [])         # weight never surfaces a non-match
         self.assertIn('referenced by: M3, M2', st.abstract(1))
-
-    def test_notice_heads_every_search(self):
-        write(os.path.join(self.st.dir, 'NOTICE.md'), 'Focus on the decoder.')
-        self.assertIn('notice from the humans running this project: Focus on the decoder.', self.st.header())
 
 
 class Evaluator(unittest.TestCase):

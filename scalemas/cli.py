@@ -52,6 +52,24 @@ def launch(st, a):
     return '\n'.join(out)
 
 
+def select_args(p):
+    p.add_argument('names', nargs='*', metavar='NAME', help='agents by name; * matches any characters')
+    for s in ('working or running', 'idle', 'waiting', 'interrupted or exited', 'stopped or stopping'):
+        p.add_argument('--' + s.split()[0], action='store_true', help=f'{s} agents')
+    p.add_argument('--all', action='store_true', help='agents in any state except stopped')
+
+
+def selected(st, a):
+    """The agents a command acts on: those named, in the selected states."""
+    classes = {c for c in agents.CLASSES if getattr(a, c)}
+    if a.all:
+        classes |= set(agents.CLASSES) - {'stopped'}
+    if not a.names and not classes:
+        raise Reject('Name agents (* matches any characters) or select them by state: --all, --working, --idle, '
+                     '--waiting, --stopped, --interrupted.')
+    return agents.select(st, a.names, classes)
+
+
 def table(st, ids):
     return '\n'.join(f'M{i:<4} {st.msgs[i]["time"]} {st.msgs[i]["author"]:<6} w={st.weight(i):.2f} '
                      f'cited={len(st.cited_by.get(i, [])):<3} {st.msgs[i]["subject"][:110]}' for i in ids)
@@ -91,24 +109,19 @@ def main(argv=None):
 
     sub.add_parser('ps', help='list agents')
 
-    p = sub.add_parser('resume', help='restart stopped agents in their conversations, with the prompt "continue"')
-    p.add_argument('names', nargs='*')
-    p.add_argument('--all', action='store_true', help='every agent that is not running and was not stopped with '
-                                                       '`scalemas stop`')
+    p = sub.add_parser('resume', help='resume agents from a stop, interruption or crash')
+    select_args(p)
 
-    p = sub.add_parser('stop', help='stop agents and mark them stopped, so that resume --all leaves them (loop '
-                                    'agents finish their current round unless --now)')
-    p.add_argument('names', nargs='*')
-    p.add_argument('--all', action='store_true', help='every agent that is running or interrupted')
+    p = sub.add_parser('tell', help='send a message to agents, resuming those not running')
+    select_args(p)
+    p.add_argument('text')
+
+    p = sub.add_parser('stop', help='stop agents (loop agents finish their current round unless --now)')
+    select_args(p)
     p.add_argument('--now', action='store_true')
 
-    p = sub.add_parser('rm', help='remove agents: stop them and delete their records, so that ps and resume no '
-                                  'longer know them; their workspaces are kept')
-    p.add_argument('names', nargs='+')
-
-    p = sub.add_parser('tell', help='send an instruction to a running agent')
-    p.add_argument('name')
-    p.add_argument('text')
+    p = sub.add_parser('rm', help="delete agents' records, so ScaleMAS forgets them; their workspaces are kept")
+    select_args(p)
 
     p = sub.add_parser('log', help="show an agent's recent activity")
     p.add_argument('name')
@@ -117,11 +130,7 @@ def main(argv=None):
     sub.add_parser('attach', help="attach to the project's tmux session: attach [NAME] [TMUX OPTIONS], "
                                   "e.g. attach fable1 -CC -r")
 
-    p = sub.add_parser('search')
-    p.add_argument('words', nargs='+')
-
-    p = sub.add_parser('show')
-    p.add_argument('ids', nargs='+')
+    sub.add_parser('stats', help='messages per author; citations within and across agents')
 
     for c, h in (('tail', 'newest messages'), ('top', 'highest citation weight')):
         p = sub.add_parser(c, help=h + ', with author and weight')
@@ -130,9 +139,13 @@ def main(argv=None):
     p = sub.add_parser('best', help='best submissions per objective')
     p.add_argument('n', nargs='?', type=int, default=10)
 
-    sub.add_parser('stats', help='messages per author; citations within and across agents')
+    p = sub.add_parser('search', help='search the board')
+    p.add_argument('words', nargs='+')
 
-    p = sub.add_parser('chain', help='evidence chain of a message: everything it rests on')
+    p = sub.add_parser('show', help='show messages')
+    p.add_argument('ids', nargs='+')
+
+    p = sub.add_parser('chain', help='evidence chain of a message')
     p.add_argument('id')
 
     p = sub.add_parser('publish', help='publish a message, optionally with a submission')
@@ -174,21 +187,24 @@ def main(argv=None):
             agents.run_loop(st, a.name)
         elif a.cmd == 'ps':
             print(agents.ps(st))
-        elif a.cmd == 'resume':
-            names = agents.resumable(st) if a.all else a.names
+        elif a.cmd in ('resume', 'stop', 'rm', 'tell'):
+            out, names = [], selected(st, a)
+            if a.cmd == 'rm' and names and any(getattr(a, c) for c in ('all', 'working', 'idle', 'waiting', 'interrupted')):
+                print(f'This removes {len(names)} agent{"s" * (len(names) > 1)}: {" ".join(names)}.\n'
+                      'Hint: `rm --stopped` removes all stopped agents.')
+                try:
+                    ok = input('Remove them? [y/N] ').strip().lower() in ('y', 'yes')
+                except EOFError:
+                    ok = False
+                if not ok:
+                    return print('Nothing removed.')
             for n in names:
-                print(agents.resume(st, n), flush=True)
-            if not names:
-                print('nothing to resume')
-        elif a.cmd == 'stop':
-            live = agents.windows(st)
-            for n in [n for n in agents.agent_names(st) if n in live or not agents.stopped(st, n)] if a.all else a.names:
-                print(agents.stop(st, n, a.now))
-        elif a.cmd == 'rm':
-            for n in a.names:
-                print(agents.remove(st, n))
-        elif a.cmd == 'tell':
-            print(agents.tell(st, a.name, a.text))
+                out.append(agents.resume(st, n) if a.cmd == 'resume' else agents.stop(st, n, a.now)
+                           if a.cmd == 'stop' else agents.remove(st, n) if a.cmd == 'rm' else agents.tell(st, n, a.text))
+                if out[-1]:
+                    print(out[-1], flush=True)
+            if not any(out):
+                print('nothing to do' if out else 'no agent selected')
         elif a.cmd == 'log':
             print(agents.log(st, a.name, a.n))
         elif a.cmd == 'attach':

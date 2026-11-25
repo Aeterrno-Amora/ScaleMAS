@@ -1,11 +1,12 @@
 """Agents: prompt rendering, presets and generated CLI configs (the MCP command must really serve; Codex must
-accept the overrides), launching into tmux windows, tell/ps/stop, and the loop runner, all driven against fake
+accept the overrides), launching into tmux windows, tell/ps/stop, states, and the loop runner, all driven against fake
 `claude` / `codex` / `agy` executables and a private tmux server."""
-import json, os, shutil, stat, subprocess, sys, tempfile, time, unittest
+import json, os, shutil, stat, subprocess, sys, tempfile, time, tomllib, unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(HERE))
 from scalemas import agents  # noqa: E402
+agents.CLAUDE_JSON = os.path.join(tempfile.mkdtemp(), '.claude.json')     # not the user's
 from scalemas.store import SUBDIR, Store  # noqa: E402
 from test_store import project, read, write  # noqa: E402
 
@@ -140,6 +141,18 @@ class Configs(unittest.TestCase):
         st.refresh()
         self.assertEqual((st.msgs[0]['author'], st.msgs[0]['refs']), ('a3', ['w/a3/notes.md']))
 
+    def test_trust_claude(self):
+        st = tool_project()
+        write(agents.CLAUDE_JSON, json.dumps({'projects': {'/x': {'hasTrustDialogAccepted': True}}, 'theme': 'dark'}))
+        agents.trust_claude(st.root)
+        conf = json.loads(read(agents.CLAUDE_JSON))
+        self.assertEqual(conf['theme'], 'dark')
+        self.assertTrue(conf['projects'][st.root]['hasTrustDialogAccepted'])
+        self.assertEqual(stat.S_IMODE(os.stat(agents.CLAUDE_JSON).st_mode), 0o600)
+        write(agents.CLAUDE_JSON, json.dumps({'projects': {os.path.dirname(st.root): {'hasTrustDialogAccepted': True}}}))
+        agents.trust_claude(st.root)                                # a trusted parent covers it
+        self.assertNotIn(st.root, json.loads(read(agents.CLAUDE_JSON))['projects'])
+
     def test_codex_overrides(self):
         st = tool_project(agents_yaml=PRESETS)
         agents.prepare(st, rec(st, 'astra', 'a2'))
@@ -222,28 +235,76 @@ class Windows(Fakes):
         subprocess.run([*agents.TMUX, 'kill-server'], check=True)
         self.assertRegex(agents.ps(st), r'astra1 .* interrupted')
         self.assertRegex(agents.ps(st), r'fable1 .* stopped')
-        self.assertEqual(agents.resumable(st), ['astra1', 'carbon1'])
+        self.assertEqual(agents.select(st, [], {'interrupted'}), ['astra1', 'carbon1'])
         self.assertEqual(agents.stop(st, 'carbon1'), 'carbon1: marked stopped (it was not running)')
         self.assertRegex(agents.ps(st), r'carbon1 .* stopped')
-        self.assertEqual(agents.resumable(st), ['astra1'])
+        self.assertEqual(agents.select(st, [], {'interrupted'}), ['astra1'])
+        self.assertEqual(agents.select(st, ['*1'], set()), ['astra1', 'carbon1', 'fable1'])
+        self.assertEqual(agents.select(st, ['*a*', 'carbon1'], {'stopped'}), ['carbon1', 'fable1'])
+        with self.assertRaisesRegex(Exception, r'There is no agent gpt\*'):
+            agents.select(st, ['gpt*'], set())
         os.remove(self.calls)
         self.assertIn('resumed astra1 in window', agents.resume(st, 'astra1'))
-        agents.resume(st, 'carbon1')
+        self.assertIn(', with the text as its prompt', agents.tell(st, 'carbon1', 'continue'))
         agents.resume(st, 'fable1')
         astra, carbon, fable = sorted(self.logged(3), key=lambda c: c['agent'])
-        self.assertEqual((astra['argv'][0], astra['argv'][-2:]), ('resume', ['S-7', 'continue']))
+        self.assertEqual((astra['argv'][0], astra['argv'][-1]), ('resume', 'S-7'))    # nothing typed
         self.assertIn('model="gpt-6.2-astra"', astra['argv'])
         self.assertEqual(carbon['argv'][-3:], ['--continue', '-i', 'continue'])
-        self.assertEqual(fable['argv'][-2:], ['--continue', 'continue'])
+        self.assertEqual(fable['argv'][-1], '--continue')
         self.assertEqual(fable['cwd'], os.path.join(st.root, 'w', 'fable1'))
-        self.assertEqual(agents.resumable(st), [])
-        with self.assertRaisesRegex(Exception, 'astra1 is running'):
-            agents.resume(st, 'astra1')
+        self.assertEqual(agents.select(st, [], {'stopped', 'interrupted'}), [])
+        self.assertEqual(agents.resume(st, 'astra1'), '')                             # already running
         self.assertEqual(agents.remove(st, 'astra1'), 'astra1: removed; its workspace w/astra1 is kept')
         self.assertEqual(agents.windows(st), {'carbon1', 'fable1'})
         self.assertNotIn('astra1', agents.ps(st))
         self.assertTrue(os.path.isdir(os.path.join(st.root, 'w', 'astra1')))
         self.assertEqual(agents.next_names(st, ['astra']), ['astra2'])
+
+    def test_states_from_hooks_and_markers(self):
+        os.environ['FAKE_TUI'] = '1'
+        st = tool_project(agents_yaml=PRESETS)
+        ws = lambda n: os.path.join(st.root, 'w', n)
+        for p in ('fable', 'astra', 'carbon'):
+            agents.launch(st, rec(st, p, p + '1'))
+        astra = next(c for c in self.logged(3) if c['agent'] == 'astra1')
+        state = lambda n: agents.state(st, agents.record(st, n), agents.windows(st))
+        hook = lambda cmd: subprocess.run(cmd, shell=True, capture_output=True, text=True, check=True).stdout
+        self.assertEqual(state('fable1'), 'running')                        # no hook has run yet
+
+        claude = json.loads(read(os.path.join(st.dir, 'agents', 'fable1', 'settings.json')))
+        self.assertEqual(claude['effortLevel'], 'xhigh')                    # the preset's settings are kept
+        hook(claude['hooks']['UserPromptSubmit'][0]['hooks'][0]['command'])
+        self.assertEqual(state('fable1'), 'working')
+        self.assertEqual(claude['hooks']['Notification'][0]['matcher'], 'idle_prompt')
+        hook(claude['hooks']['Notification'][0]['hooks'][0]['command'])
+        self.assertEqual(state('fable1'), 'idle')
+        write(waiting := os.path.join(st.dir, 'agents', 'fable1', 'waiting'), str(os.getpid()))
+        self.assertEqual(state('fable1'), 'waiting')
+        os.remove(waiting)
+
+        self.assertIn('--dangerously-bypass-hook-trust', astra['argv'])
+        codex = tomllib.loads('\n'.join(a for a in astra['argv'] if a.startswith('hooks.')))['hooks']
+        hook(codex['UserPromptSubmit'][0]['hooks'][0]['command'])
+        self.assertEqual(state('astra1'), 'working')
+        hook(codex['Interrupt'][0]['hooks'][0]['command'])
+        self.assertEqual(state('astra1'), 'idle')
+
+        agy = json.loads(read(os.path.join(ws('carbon1'), '.agents', 'hooks.json')))['scalemas-activity']
+        self.assertEqual(hook(agy['PreInvocation'][0]['command']), '{}\n')   # agy reads the hook's JSON output
+        self.assertEqual(state('carbon1'), 'working')
+
+        r = agents.record(st, 'carbon1')                                    # as if carbon1 ran in loop mode
+        agents.save_record(st, dict(r, mode='loop'))
+        agents.stop(st, 'carbon1')
+        self.assertEqual(state('carbon1'), 'stopping')
+        self.assertEqual(agents.resume(st, 'carbon1'), 'carbon1: goes on')
+        self.assertEqual(state('carbon1'), 'working')
+        agents.stop(st, 'carbon1')
+        write(os.path.join(st.dir, 'agents', 'carbon1', 'exit_status'), '0\n')     # the loop has ended
+        self.assertEqual(state('carbon1'), 'stopped')
+        os.remove(os.path.join(st.dir, 'agents', 'carbon1', 'STOP'))
+        self.assertEqual(state('carbon1'), 'exited 0')
 
     def test_attach_sorts_tmux_options_from_attach_flags(self):
         st = tool_project()
@@ -297,7 +358,7 @@ class Loop(Fakes):
     def test_stop_file_ends_the_loop(self):
         st = tool_project()
         agents.prepare(st, rec(st, 'claude', 'a1', mode='loop'))
-        open(os.path.join(st.dir, 'STOP'), 'w').close()
+        agents.stop(st, 'a1')
         agents.run_loop(st, 'a1')                                    # returns without running a round
         self.assertNotIn('round', agents.record(st, 'a1'))
 

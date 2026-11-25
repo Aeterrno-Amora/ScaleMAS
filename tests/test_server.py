@@ -5,6 +5,7 @@ import json, os, subprocess, sys, tempfile, threading, time, unittest
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(HERE))
 from scalemas import agents  # noqa: E402
+agents.CLAUDE_JSON = os.path.join(tempfile.mkdtemp(), '.claude.json')     # not the user's
 from scalemas.store import SUBDIR, Store  # noqa: E402
 from test_store import project, write  # noqa: E402
 
@@ -132,6 +133,10 @@ class Server(unittest.TestCase):
         self.assertIn('wait_result: a message from the human running this project:\nLook at trees.',
                       c.result(rid)['content'][0]['text'])
         self.assertFalse(agents.waiting(st, 'a1'))
+        write(os.path.join(st.dir, 'agents', 'a1', 'inbox.md'), 'Look at roots.')   # queued for a busy agent
+        self.assertTrue(c.tool('visit_messages', ids=['M0']).endswith(
+            '\n\nMessage from the human running this project:\nLook at roots.'))
+        self.assertNotIn('roots', c.tool('visit_messages', ids=['M0']))              # delivered once
 
         rid = c.send('tools/call', dict(name='search_board', arguments=dict(query='primes', wait=True)))
         time.sleep(1)
