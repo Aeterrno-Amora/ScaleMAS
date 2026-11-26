@@ -17,8 +17,8 @@ Rules, as in the paper (§2.3, App. C.1):
 - Citation weight: s = 0 at birth; each later message citing m moves s_m a fraction alpha toward 1; each
   publish multiplies every weight by `decay`.  The publish count is the clock, so weights do not fade while
   nobody works.  File refs carry no weight.
-- Ranking: messages with a positive BM25 score, by s_m + BM25 / max BM25 (ties: earlier first).  Readers
-  never see a message's author or weight.
+- Ranking: messages with a positive BM25 score, by s_m + BM25 / max BM25 (ties: earlier first).  Weights
+  are not shown to agents.
 Beyond the paper: a message may carry a submission, which an evaluator checks before it is published; the
 best submission for each objective heads every search.
 """
@@ -233,17 +233,18 @@ class Store:
 
     # -- display -------------------------------------------------------------------------
     def brief(self, i):
-        s = self.msgs[i]['subject'].replace('\n', ' ')
-        return f'M{i} — {s[:140]}{"…" if len(s) > 140 else ""}'
+        m = self.msgs[i]
+        s = m['subject'].replace('\n', ' ')
+        return f'M{i} ({m["author"]}) — {s[:140]}{"…" if len(s) > 140 else ""}'
 
     def submit_line(self, s):
         met = ', '.join(f'{k} {num(v)}' for k, v in s['metrics'].items())
         return f'submit: {s["path"]}{" [" + s["track"] + "]" if s.get("track") else ""} passed{": " + met if met else ""}'
 
     def abstract(self, i, best=()):
-        """What searches show of a message: subject, submission, refs and citers.  best: objectives it leads."""
+        """What searches show of a message: author, time, subject, submission, refs and citers.  best: objectives it leads."""
         m = self.msgs[i]
-        out = [f'M{i} ({m["time"]}){" [best for " + "; ".join(best) + "]" if best else ""} {m["subject"]}']
+        out = [f'M{i} ({m["author"]}, {m["time"]}){" [best for " + "; ".join(best) + "]" if best else ""} {m["subject"]}']
         if 'submit' in m:
             out.append('  ' + self.submit_line(m['submit']))
         if m['refs']:
@@ -254,9 +255,9 @@ class Store:
         return '\n'.join(out)
 
     def show(self, i):
-        """The whole message, with its refs and newest citers by subject."""
+        """The whole message, with its refs and newest citers by author and subject."""
         m = self.msgs[i]
-        out = [f'=== M{i} · {m["time"]}', f'subject: {m["subject"]}', f'body:\n{m["body"]}', f'rationale: {m["rationale"]}']
+        out = [f'=== M{i} · {m["author"]} · {m["time"]}', f'subject: {m["subject"]}', f'body:\n{m["body"]}', f'rationale: {m["rationale"]}']
         if s := m.get('submit'):
             out.append(self.submit_line(s) + (f' — {s["summary"]}' if s.get('summary') else ''))
         if m['refs']:

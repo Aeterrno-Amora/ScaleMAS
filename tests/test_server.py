@@ -82,10 +82,11 @@ class Server(unittest.TestCase):
 
         c = Client(['--project', root, 'serve'])                  # a new session has seen nothing
         out = c.tool('search_board', query='tested')
-        self.assertIn('Best submissions:\nM1 (', out)
+        self.assertIn('Best submissions:\nM1 (human, ', out)
         self.assertIn('[best for min n] I have tested a submission\n  submit: .substrate/submissions/M1-c.txt passed', out)
-        self.assertIn('1 of 2 matching messages:\nM0', out)
+        self.assertIn('1 of 2 matching messages:\nM0 (human, ', out)
         self.assertNotIn('body', out)                              # abstracts only
+        self.assertTrue(c.tool('visit_messages', ids=['M0']).startswith('=== M0 · human · '))
         out = c.tool('search_board', query='tested')               # shown within the hour: ids only
         self.assertIn('Still best, shown to you recently: M1 for min n', out)
         self.assertIn('All 2 matching messages were shown to you in the past 60 minutes: M0, M1', out)

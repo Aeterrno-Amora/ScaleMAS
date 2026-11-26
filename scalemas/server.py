@@ -33,7 +33,7 @@ def tools(cfg, tracks):
                          'characters; put long content in files and reference them.',
              inputSchema=dict(type='object', required=['subject', 'body', 'rationale'], properties=pub)),
         dict(name='search_board',
-             description=f'Find messages by wording: up to {k} message summaries (subject, {"submission, " if tracks else ""}'
+             description=f'Find messages by wording: up to {k} message summaries (author, time, subject, {"submission, " if tracks else ""}'
                          'refs, citers), ranked by text relevance and by how much later work builds on them'
                          f'{", after the best submissions" if tracks else ""}. Messages shown to you in the past '
                          f'{cfg["search"]["reshow_minutes"]} minutes are listed by id only.',

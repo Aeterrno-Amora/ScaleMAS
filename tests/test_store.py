@@ -73,6 +73,9 @@ class Rules(unittest.TestCase):
         write(os.path.join(ws, 'notes.md'), '')
         i = st.publish('I have read the evaluator', 'notes.md on eval.py', '', ['notes.md', os.path.join(self.root, 'eval.py')])
         self.assertEqual((st.msgs[i]['refs'], st.msgs[i]['author']), (['agents/a1/notes.md', 'eval.py'], 'a1'))
+        self.assertTrue(st.abstract(i).startswith('M0 (a1, '))
+        self.assertTrue(st.show(i).startswith('=== M0 · a1 · '))
+        self.assertTrue(st.brief(i).startswith('M0 (a1) — '))
 
     def test_weight_and_ranking(self):
         st = self.st
