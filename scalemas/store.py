@@ -10,10 +10,10 @@ A project keeps its state in <root>/.substrate/:
   agents/NAME/    per-agent launch files, inbox and log (see agents.py)
 
 Rules, as in the paper (§2.3, App. C.1):
-- A message is (subject, body, rationale, refs).  A ref is an earlier message `M<n>` or a file or directory
-  path.  publish rejects the whole message if a ref does not exist or is not named: a message ref in the
-  rationale, a path (or its basename) in the body or the rationale.  Paths are stored relative to the root
-  (absolute outside it); a submission's path becomes that of its evaluated copy.
+- A message is (subject, body, refs).  A ref is an earlier message `M<n>` or a file or directory path.
+  publish rejects the whole message if a ref does not exist or is not named in the body (for a path, the
+  path or its basename).  Paths are stored relative to the root (absolute outside it); a submission's path
+  becomes that of its evaluated copy.
 - Citation weight: s = 0 at birth; each later message citing m moves s_m a fraction alpha toward 1; each
   publish multiplies every weight by `decay`.  The publish count is the clock, so weights do not fade while
   nobody works.  File refs carry no weight.
@@ -33,7 +33,7 @@ USER_CONFIG = os.path.expanduser('~/.config/scalemas/config.yaml')
 DEFAULTS = {
     'workspace': 'agents/{name}',
     'search': {'k': 8, 'alpha': 0.3, 'decay': 0.99, 'k1': 1.5, 'b': 0.75, 'reshow_minutes': 60, 'wait_hours': 24},
-    'message': {'subject_chars': 400, 'body_chars': 4000, 'rationale_chars': 1200, 'max_refs': 32},
+    'message': {'subject_chars': 400, 'body_chars': 4000, 'max_refs': 32},
     'evaluator': {},
     'agents': {'claude': {'cli': 'claude'}, 'codex': {'cli': 'codex'}, 'agy': {'cli': 'agy'}},
 }
@@ -162,7 +162,7 @@ class Store:
         assert i == len(self.msgs), f'messages.jsonl out of order at id {i}'
         self.msgs.append(m)
         sub = m.get('submit')
-        tf = Counter(terms(' '.join((m['subject'], m['body'], m['rationale'], sub['path'] if sub else ''))))
+        tf = Counter(terms(' '.join((m['subject'], m['body'], m.get('rationale', ''), sub['path'] if sub else ''))))
         for t, c in tf.items():
             self.post[t][i] = c
         n = sum(tf.values())
@@ -257,7 +257,9 @@ class Store:
     def show(self, i):
         """The whole message, with its refs and newest citers by author and subject."""
         m = self.msgs[i]
-        out = [f'=== M{i} · {m["author"]} · {m["time"]}', f'subject: {m["subject"]}', f'body:\n{m["body"]}', f'rationale: {m["rationale"]}']
+        out = [f'=== M{i} · {m["author"]} · {m["time"]}', f'subject: {m["subject"]}', f'body:\n{m["body"]}']
+        if m.get('rationale'):
+            out.append(f'rationale: {m["rationale"]}')
         if s := m.get('submit'):
             out.append(self.submit_line(s) + (f' — {s["summary"]}' if s.get('summary') else ''))
         if m['refs']:
@@ -272,13 +274,13 @@ class Store:
         return f'[board: {len(self.msgs)} messages]'
 
     # -- writing -------------------------------------------------------------------------
-    def check(self, subject, body, rationale, refs):
-        """Normalized (subject, body, rationale, refs), or Reject."""
+    def check(self, subject, body, refs):
+        """Normalized (subject, body, refs), or Reject."""
         lim = self.cfg['message']
-        subject, body, rationale = (str(x or '').strip() for x in (subject, body, rationale))
+        subject, body = (str(x or '').strip() for x in (subject, body))
         if not subject or not body:
             raise Reject('subject and body must be non-empty.')
-        for field, text in (('subject', subject), ('body', body), ('rationale', rationale)):
+        for field, text in (('subject', subject), ('body', body)):
             if len(text) > lim[field + '_chars']:
                 raise Reject(f'{field} has {len(text):,} characters; the limit is {lim[field + "_chars"]:,}. '
                              'Put long content in a file and reference it.')
@@ -289,11 +291,11 @@ class Store:
                 continue
             if g := MSG_RE.match(r):
                 r, ok = f'M{int(g[1])}', int(g[1]) < len(self.msgs)
-                named = re.search(rf'(?<![A-Za-z0-9])(?:M|Message){int(g[1])}(?!\d)', rationale, re.I)
+                named = re.search(rf'(?<![A-Za-z0-9])(?:M|Message){int(g[1])}(?!\d)', body, re.I)
             else:
                 p = self.resolve(r)
                 given, r, ok = r, self.disp(p), os.path.exists(p)
-                named = any(x in body or x in rationale for x in (given, r, os.path.basename(p)))
+                named = any(x in body for x in (given, r, os.path.basename(p)))
             if r in out:
                 continue
             out.append(r)
@@ -307,9 +309,9 @@ class Store:
             raise Reject(f'Rejected, nothing written: ref(s) {", ".join(bad)} do not exist (the board has '
                          f'M0..M{len(self.msgs) - 1}; paths are relative to {self.root} or to your workspace).')
         if unnamed:
-            raise Reject('Rejected, nothing written: the rationale must name every message ref with what it '
-                         'contributed, and the body or rationale every file ref; not named: ' + ', '.join(unnamed) + '.')
-        return subject, body, rationale, out
+            raise Reject('Rejected, nothing written: the body must name every ref with what it contributed; '
+                         'not named: ' + ', '.join(unnamed) + '.')
+        return subject, body, out
 
     def evaluate(self, path, track=None):
         """Run a track's evaluator on a fresh copy of `path`.  Returns (submission record, the copy's path); the
@@ -370,22 +372,21 @@ class Store:
                          f'stdout tail: {out[-800:]}\nstderr tail: {err[-1200:]}')
         return res
 
-    def publish(self, subject, body, rationale, refs=(), submit=None, track=None):
+    def publish(self, subject, body, refs=(), submit=None, track=None):
         """Append a message; returns its id.  With `submit`, the path is evaluated first (see evaluate) and the
         message is published only if it passes, keeping the evaluated copy as submissions/M<id>-<name>, which
         becomes the submission's path."""
         self.refresh()
-        self.check(subject, body, rationale, refs)          # fail before a long evaluation
+        self.check(subject, body, refs)          # fail before a long evaluation
         sub, cp = self.evaluate(submit, track) if submit else (None, None)
         try:
             with open(os.path.join(self.dir, 'lock'), 'w') as lk:
                 fcntl.flock(lk, fcntl.LOCK_EX)
                 self.refresh()
-                subject, body, rationale, refs = self.check(subject, body, rationale, refs)
+                subject, body, refs = self.check(subject, body, refs)
                 i = len(self.msgs)
                 m = dict(id=i, time=time.strftime('%Y-%m-%d %H:%M'), author=self.me,
-                         model=os.environ.get('SCALEMAS_MODEL', ''), subject=subject, body=body, rationale=rationale,
-                         refs=refs)
+                         model=os.environ.get('SCALEMAS_MODEL', ''), subject=subject, body=body, refs=refs)
                 if sub:
                     final = os.path.join(self.dir, 'submissions', f'M{i}-{os.path.basename(cp)}')
                     os.replace(cp, final)

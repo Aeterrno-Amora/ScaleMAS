@@ -18,7 +18,6 @@
 # message:                # limits, in characters
 #   subject_chars: 400
 #   body_chars: 4000
-#   rationale_chars: 1200
 #   max_refs: 32
 
 # The evaluator command runs in the project root, with `{path}` replaced by the submitted file or directory.

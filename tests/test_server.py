@@ -71,11 +71,11 @@ class Server(unittest.TestCase):
         self.assertEqual(list(tools), ['publish_message', 'search_board', 'visit_messages'])
         self.assertIn('submit', tools['publish_message']['inputSchema']['properties'])
         self.assertNotIn('track', tools['publish_message']['inputSchema']['properties'])
-        self.assertEqual(c.tool('publish_message', subject='I have tested MCP', body='ok', rationale=''), 'Published as M0.')
+        self.assertEqual(c.tool('publish_message', subject='I have tested MCP', body='ok'), 'Published as M0.')
         self.assertIn('Not found: M9', c.tool('visit_messages', ids=['M0', 'M9']))
-        self.assertTrue(c.tool('publish_message', subject='x', body='y', rationale='', refs=['M9']).startswith('ERROR'))
+        self.assertTrue(c.tool('publish_message', subject='x', body='y', refs=['M9']).startswith('ERROR'))
         write(os.path.join(root, 'c.txt'), '19')
-        out = c.tool('publish_message', subject='I have tested a submission', body='b', rationale='', submit='c.txt')
+        out = c.tool('publish_message', subject='I have tested a submission', body='b', submit='c.txt')
         self.assertIn('Published as M1. submit: .substrate/submissions/M1-c.txt passed: n 19, digits 2 — n = 19\nBest for min n: M1 (this one)', out)
         self.assertEqual(c.request('bogus')['code'], -32601)
         c.close()
@@ -100,11 +100,11 @@ class Server(unittest.TestCase):
         c.close()
         os.makedirs(ws := os.path.join(project(), 'agents', 'a1'))
         c = Client(['serve'], cwd=ws)                               # the project is found from the cwd
-        self.assertEqual(c.tool('publish_message', subject='s', body='b', rationale=''), 'Published as M0.')
+        self.assertEqual(c.tool('publish_message', subject='s', body='b'), 'Published as M0.')
         c.close()
         c = Client(['serve'], cwd=tempfile.mkdtemp())
         self.assertNotIn('submit', c.request('tools/list')['tools'][0]['inputSchema']['properties'])
-        self.assertIn('scalemas init', c.tool('publish_message', subject='s', body='b', rationale=''))
+        self.assertIn('scalemas init', c.tool('publish_message', subject='s', body='b'))
         c.close()
 
     def test_wait(self):

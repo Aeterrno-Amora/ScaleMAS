@@ -151,12 +151,11 @@ def main(argv=None):
     p = sub.add_parser('publish', help='publish a message, optionally with a submission')
     p.add_argument('--subject', required=True)
     p.add_argument('--body', required=True)
-    p.add_argument('--rationale', default='')
     p.add_argument('--ref', action='append', default=[])
     p.add_argument('--submit', help='file or directory to evaluate')
     p.add_argument('--track')
 
-    p = sub.add_parser('import', help='publish each line of a JSONL file {subject, body, rationale, refs}')
+    p = sub.add_parser('import', help='publish each line of a JSONL file {subject, body, refs}')
     p.add_argument('file')
 
     p = sub.add_parser('_loop')
@@ -234,15 +233,16 @@ def main(argv=None):
             g = MSG_RE.match(a.id) or MSG_RE.match('M' + a.id)
             print(table(st, st.chain(int(g[1]))))
         elif a.cmd == 'publish':
-            print(server.Session(st).publish(dict(subject=a.subject, body=a.body, rationale=a.rationale, refs=a.ref,
+            print(server.Session(st).publish(dict(subject=a.subject, body=a.body, refs=a.ref,
                                                   submit=a.submit, track=a.track)))
         elif a.cmd == 'import':
             with open(a.file) as f:
                 for n, line in enumerate(f, 1):
                     if line.strip():
                         m = json.loads(line)
+                        body = m['body'] + (f'\n\n{m["rationale"]}' if m.get('rationale') else '')
                         try:
-                            print(f'M{st.publish(m["subject"], m["body"], m.get("rationale", ""), m.get("refs", []))}')
+                            print(f'M{st.publish(m["subject"], body, m.get("refs", []))}')
                         except Reject as e:
                             raise Reject(f'line {n}: {e}')
     except Reject as e:

@@ -61,7 +61,7 @@ PRESETS = '''agents:
 def serve_publish(srv, cwd, **args):
     """Output of the configured MCP server, started in `cwd`, for one publish_message call."""
     call = dict(jsonrpc='2.0', id=1, method='tools/call', params=dict(
-        name='publish_message', arguments=dict(subject='s', body='see notes.md', rationale='', **args)))
+        name='publish_message', arguments=dict(subject='s', body='see notes.md', **args)))
     return subprocess.run([srv['command']] + srv['args'], capture_output=True, text=True, cwd=cwd,
                           env=dict(os.environ, **srv['env']), input=json.dumps(call)).stdout
 

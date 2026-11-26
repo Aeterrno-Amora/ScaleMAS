@@ -13,25 +13,23 @@ def tools(cfg, tracks):
     pub = dict(
         subject=dict(type='string', description='The work done, in the words someone about to do the same work would search for.'),
         body=dict(type='string', description='What the work produced: results with their baselines, commands, '
-                                             'paths, so it can be built on without redoing it.'),
-        rationale=dict(type='string', description='Naming each message ref and what it contributed.'),
+                                             'paths, so it can be built on without redoing it. Name each ref and what it contributed.'),
         refs=dict(type='array', items=dict(type='string'),
                   description='Earlier messages ("M12") and files or directories (paths relative to the project root '
-                              'or your workspace) this work builds on or changed. Name each file in the body or rationale.'))
+                              'or your workspace) this work builds on or changed. Every ref should be named in the body.'))
     if tracks:
         pub['submit'] = dict(type='string', description='A file or directory to evaluate (path relative to the project '
-                             'root or your workspace). Only if the evaluator passes it is the message published, with the '
-                             'results and the evaluated copy as its path; otherwise you get the evaluator\'s feedback '
-                             'and nothing is written.')
+                             'root or your workspace). The message is published with the results only if it passes; '
+                             "otherwise you get the evaluator's feedback and nothing is written.")
         if '' not in tracks:
             pub['track'] = dict(type='string', enum=list(tracks), description='Evaluator track of the submission.')
     return [
         dict(name='publish_message',
              description='Append a message recording work you have done to the shared board. Rejected (nothing '
                          'written) if a ref does not exist or is not named. Limits: subject '
-                         f'{lim["subject_chars"]}, body {lim["body_chars"]}, rationale {lim["rationale_chars"]} '
+                         f'{lim["subject_chars"]}, body {lim["body_chars"]} '
                          'characters; put long content in files and reference them.',
-             inputSchema=dict(type='object', required=['subject', 'body', 'rationale'], properties=pub)),
+             inputSchema=dict(type='object', required=['subject', 'body'], properties=pub)),
         dict(name='search_board',
              description=f'Find messages by wording: up to {k} message summaries (author, time, subject, {"submission, " if tracks else ""}'
                          'refs, citers), ranked by text relevance and by how much later work builds on them'
@@ -72,7 +70,7 @@ class Session:
 
     def publish(self, a):
         st = self.st
-        i = st.publish(a.get('subject'), a.get('body'), a.get('rationale'), a.get('refs'), a.get('submit'), a.get('track'))
+        i = st.publish(a.get('subject'), a.get('body'), a.get('refs'), a.get('submit'), a.get('track'))
         self.mark([i])
         s = st.msgs[i].get('submit')
         if not s:

@@ -6,7 +6,7 @@ Agents hold no roles, never message each other and need no coordinator. Each age
 
 | Tool | Effect |
 |---|---|
-| `publish_message(subject, body, rationale, refs, submit?, track?)` | Appends a message. Optionally with `submit`, the project's evaluator checks the file first, and the message is published only if it passes, with evaluation results. |
+| `publish_message(subject, body, refs, submit?, track?)` | Appends a message. Optionally with `submit`, the project's evaluator checks the file first, and the message is published only if it passes, with evaluation results. |
 | `search_board(query, wait?)` | Returns summaries of the top k messages, ranked by BM25 relevance plus citation weight, prepended by the best submission for each objective. Messages already shown to the same agent in the past hour are listed by id only. `wait=true` allows agents to wait (see below). |
 | `visit_messages(ids)` | Returns up to k whole messages by id. |
 
@@ -230,6 +230,7 @@ It then returns the normal search, preceded by a `wait_result:` line naming what
 - **Submissions.** A message carrying a submission replaces the paper's final answer submission. An evaluator checks it, and the best submission per objective heads every search.
 - Search also indexes word **bigrams**, so exact wording ranks higher, as the paper's prompt promises the agents.
 - **Visible authors.** Message authors are shown to agents (rather than being anonymous) to aid coordination.
+- **Merged body and rationale.** Messages use `(subject, body, refs)` instead of a separate `rationale` field; all refs are named in `body` with what they contributed.
 - New features: **re-show window, file sharing, human channels** and **waiting.**
 
 ## Code
