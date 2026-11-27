@@ -163,6 +163,29 @@ class Server(unittest.TestCase):
         self.assertIn('wait_result: nothing new in 0.0005 h', c.tool('search_board', query='primes', wait=True))
         c.close()
 
+    def test_rejudge_tool(self):
+        root = project('evaluator:\n  a:\n    command: python3 eval.py {path}\n    objectives: [min n]\n    allow_edit: true\n'
+                       '  b:\n    command: python3 eval.py {path}\n')
+        c = Client(['--project', root, 'serve'])
+        tools = {t['name']: t for t in c.request('tools/list')['tools']}
+        self.assertIn('rejudge_submissions', tools)
+        self.assertEqual(tools['rejudge_submissions']['inputSchema']['properties']['track']['enum'], ['a'])
+        write(os.path.join(root, 'c19.txt'), '19')
+        write(os.path.join(root, 'c55.txt'), '55')
+        c.tool('publish_message', subject='try 55', body='b', submit='c55.txt', track='a')
+        c.tool('publish_message', subject='try 19', body='b', submit='c19.txt', track='a')
+        write(os.path.join(root, 'eval.py'),
+              'import json, sys\n'
+              's = open(sys.argv[1]).read().strip()\n'
+              'ok = s.isdigit() and sum(map(int, s)) == 10 and int(s) >= 50\n'
+              'print(json.dumps(dict(ok=ok, metrics=dict(n=int(s)) if ok else {}, summary="strict")))\n')
+        out = c.tool('rejudge_submissions')
+        self.assertIn('Rejudged 2 submissions (1 passed, 1 failed, 0 unchanged):', out)
+        self.assertIn('M1 [a]: failed — strict', out)
+        self.assertIn('Best for a: min n: M0 (n 55)', out)
+        self.assertTrue(c.tool('rejudge_submissions', track='b').startswith('ERROR'))
+        c.close()
+
 
 if __name__ == '__main__':
     unittest.main()

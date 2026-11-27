@@ -32,14 +32,17 @@
 #   command: python3 .substrate/evaluate.py {path}
 #   objectives: [min bytes]
 #   timeout: 900          # seconds; the evaluator's process group is killed after this
+#   allow_edit: true      # (default false) allow agents to edit the evaluator
 #
 # Several tracks, ranked separately
 # evaluator:
 #   problem 1:
 #     command: python3 .substrate/evaluate1.py {path}
 #     objectives: [min code, min memory]
+#     allow_edit: true
 #   problem 2:
 #     command: python3 .substrate/evaluate2.py {path}
+#     allow_edit: true
 
 # Agent presets for `scalemas launch`, usually in ~/.config/scalemas/config.yaml.
 # The built-in presets `claude`, `codex` and `agy` run the CLI with your own defaults.

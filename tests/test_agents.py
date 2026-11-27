@@ -83,10 +83,14 @@ class Prompt(unittest.TestCase):
         self.assertIn('# Notes from the human\n\nTry primes.', p)
         self.assertIn('`w/a1`', p)
         self.assertNotIn('{{name', p)
-        p = agents.render_prompt(tool_project('  a:\n    command: x\n  b:\n    command: y\n    objectives: [max s]\n'),
+        self.assertNotIn('rejudge_submissions', p)
+        p = agents.render_prompt(tool_project('  a:\n    command: x\n    allow_edit: true\n  b:\n    command: y\n    objectives: [max s]\n'),
                                  'a1', dict(mode='loop'))
         self.assertIn('and `track` set to one of "a", "b"', p)
         self.assertIn('(a: pass/fail; b: max s)', p)
+        self.assertIn('editable evaluator (a: `x`)', p)
+        self.assertIn('rejudge_submissions', p)
+        self.assertNotIn('`y`', p)
         self.assertIn('You run unattended, in rounds', p)
         p = agents.render_prompt(tool_project(None), 'a1', {})
         self.assertNotIn('SUBMIT', p)

@@ -139,6 +139,9 @@ def main(argv=None):
     p = sub.add_parser('best', help='best submissions per objective')
     p.add_argument('n', nargs='?', type=int, default=10)
 
+    p = sub.add_parser('rejudge', help='re-run editable evaluator(s) on all archived submissions')
+    p.add_argument('track', nargs='?')
+
     p = sub.add_parser('search', help='search the board')
     p.add_argument('words', nargs='+')
 
@@ -218,6 +221,8 @@ def main(argv=None):
             print(table(st, sorted(range(len(st.msgs)), key=lambda i: -st.weight(i))[:a.n]))
         elif a.cmd == 'best':
             print(best(st, a.n))
+        elif a.cmd == 'rejudge':
+            print(server.Session(st).rejudge(a.track))
         elif a.cmd == 'stats':
             by = Counter(m['author'] for m in st.msgs)
             models = Counter(m['model'] or '-' for m in st.msgs)

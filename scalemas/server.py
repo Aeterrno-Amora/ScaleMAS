@@ -23,10 +23,10 @@ def tools(cfg, tracks):
                              "otherwise you get the evaluator's feedback and nothing is written.")
         if '' not in tracks:
             pub['track'] = dict(type='string', enum=list(tracks), description='Evaluator track of the submission.')
-    return [
+    out = [
         dict(name='publish_message',
              description='Append a message recording work you have done to the shared board. Rejected (nothing '
-                         'written) if a ref does not exist or is not named. Limits: subject '
+                         'written) if a ref does not exist or is not named in the body. Limits: subject '
                          f'{lim["subject_chars"]}, body {lim["body_chars"]} '
                          'characters; put long content in files and reference them.',
              inputSchema=dict(type='object', required=['subject', 'body'], properties=pub)),
@@ -44,6 +44,16 @@ def tools(cfg, tracks):
              inputSchema=dict(type='object', required=['ids'], properties=dict(
                  ids=dict(type='array', items=dict(type='string'), description='Message ids, e.g. ["M12", "M3"].')))),
     ]
+    if editable := [t for t, s in tracks.items() if s.get('allow_edit')]:
+        rejudge = {}
+        if '' not in tracks:
+            rejudge['track'] = dict(type='string', enum=editable, description='Optional track to rejudge; omit to rejudge all editable tracks.')
+        out.append(
+            dict(name='rejudge_submissions',
+                description='Re-run the evaluator on all archived submissions, replacing recorded metrics.',
+                inputSchema=dict(type='object', properties=rejudge))
+        )
+    return out
 
 
 class Session:
@@ -125,15 +135,15 @@ class Session:
         """Block until an unread message is among the top k for the query, an unread message leads an objective,
         or the human sends this agent a message (scalemas tell); the wait_result line, or None if cancelled."""
         st, k, hours = self.st, self.st.cfg['search']['k'], self.st.cfg['search']['wait_hours']
-        deadline, size = time.time() + hours * 3600, -1
+        deadline, stamp = time.time() + hours * 3600, None
         marker = os.path.join(self.adir, 'waiting')
         if os.path.isdir(self.adir):
             with open(marker, 'w') as f:
                 f.write(str(os.getpid()))
         try:
             while True:
-                if (cur := os.path.getsize(st.file)) != size:
-                    size = cur
+                if (cur := st.stamp()) != stamp:
+                    stamp = cur
                     if new := [i for i in st.rank(query)[:k] if self.unread(i)]:
                         return f'wait_result: M{new[0]} is new to you among the top {k} for your query.'
                     for label, i in st.bests():
@@ -169,6 +179,31 @@ class Session:
         self.mark(found)
         return '\n\n'.join(out)
 
+    def rejudge(self, track=None):
+        st = self.st
+        targets, evaluated = st.rejudge(track)
+        if not evaluated:
+            return 'No submissions to rejudge.'
+        passed = sum(1 for _, _, _, r, _ in evaluated if r['ok'])
+        failed = len(evaluated) - passed
+        changed = [e for e in evaluated if e[4]]
+        unchanged = len(evaluated) - len(changed)
+        out = [f'Rejudged {len(evaluated)} submission{"s" * (len(evaluated) != 1)} '
+               f'({passed} passed, {failed} failed, {unchanged} unchanged)' + (':' if changed else '.')]
+        for i, t, old, rec, _ in changed:
+            tag = f' [{t}]' if t else ''
+            if rec['ok']:
+                met = ', '.join(f'{k} {num(v)}' for k, v in rec['metrics'].items())
+                desc = f'passed{": " + met if met else ""}' + (f' — {rec["summary"]}' if rec.get('summary') else '')
+            else:
+                desc = 'failed' + (f' — {rec["summary"]}' if rec.get('summary') else '')
+            out.append(f'  M{i}{tag}: {desc}')
+        for label, j in st.bests():
+            if '' in targets or any(label.startswith(t + ': ') for t in targets):
+                val = st.msgs[j]['submit']['metrics'].get(metric := label.rsplit(' ', 1)[-1])
+                out.append(f'Best for {label}: M{j}' + (f' ({metric} {num(val)})' if val is not None else ''))
+        return '\n'.join(out)
+
 
 def take_inbox(adir):
     """Text queued for an agent by `scalemas tell`, consumed once; '' if none."""
@@ -191,6 +226,8 @@ def call(sess, name, a, cancelled=None):
         out = sess.search(str(a.get('query', '')), bool(a.get('wait')), cancelled)
     elif name == 'visit_messages':
         out = sess.visit(a.get('ids'))
+    elif name == 'rejudge_submissions':
+        out = sess.rejudge(a.get('track'))
     else:
         raise Reject(f'Unknown tool {name}.')
     if out is not None and (note := take_inbox(sess.adir)):

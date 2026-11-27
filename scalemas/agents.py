@@ -63,16 +63,18 @@ def render_prompt(store, name, rec):
     tracks = store.tracks
     objectives = '; '.join((f'{t}: ' if t else '') + (', '.join(' '.join(o) for o in s['objectives']) or 'pass/fail')
                            for t, s in tracks.items())
+    editable = [(t, s['command']) for t, s in tracks.items() if s['allow_edit']]
+    editable_evaluators = '; '.join(f'{t}: `{cmd}`' if t else f'`{cmd}`' for t, cmd in editable)
     with open(os.path.join(HERE, 'templates', 'prompt.md')) as f:
         t = f.read()
     brief = rec.get('brief', '').strip()
     names = dict(name=name, root=store.root, workspace=store.disp(store.workspace(name)))
     goal = re.sub(r'\{\{(\w+)\}\}', lambda m: names.get(m[1], m[0]), goal)
     for tag, on in (('evaluator', bool(tracks)), ('tracks', bool(tracks) and '' not in tracks),
-                    ('loop', rec.get('mode') == 'loop'), ('brief', bool(brief))):
+                    ('editable_evaluators', bool(editable)), ('loop', rec.get('mode') == 'loop'), ('brief', bool(brief))):
         t = re.sub(r'\{\{#%s\}\}(.*?)\{\{/%s\}\}' % (tag, tag), lambda m: m[1] if on else '', t, flags=re.S)
     vals = dict(names, goal=goal, brief=brief, objectives=objectives, tracks=', '.join(f'"{x}"' for x in tracks),
-                wait_hours=str(store.cfg['search']['wait_hours']))
+                editable_evaluators=editable_evaluators, wait_hours=str(store.cfg['search']['wait_hours']))
     return re.sub(r'\{\{(\w+)\}\}', lambda m: vals[m[1]], t)
 
 

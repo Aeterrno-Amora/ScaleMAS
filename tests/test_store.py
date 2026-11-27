@@ -154,6 +154,49 @@ class Evaluator(unittest.TestCase):
         with self.assertRaisesRegex(Reject, 'objective .least n. must read'):
             Store(project('evaluator:\n  command: x\n  objectives: [least n]\n'))
 
+    def test_rejudge(self):
+        with self.assertRaisesRegex(Reject, 'allow_edit'):
+            self.st.rejudge()
+        root = project('evaluator:\n  command: python3 eval.py {path}\n  objectives: [min n]\n  allow_edit: true\n')
+        st = Store(root)
+        st.publish('try 55', 'b', submit=write(os.path.join(root, 'c55.txt'), '55'))
+        st.publish('try 19', 'b', submit=write(os.path.join(root, 'c19.txt'), '19'))
+        self.assertEqual(st.bests(), [('min n', 1)])
+        # Fix evaluator bug: reject n < 50
+        write(os.path.join(root, 'eval.py'),
+              'import json, sys\n'
+              's = open(sys.argv[1]).read().strip()\n'
+              'ok = s.isdigit() and sum(map(int, s)) == 10 and int(s) >= 50\n'
+              'print(json.dumps(dict(ok=ok, metrics=dict(n=int(s) + 1) if ok else {}, summary="strict n = " + s)))\n')
+        _, res = st.rejudge()
+        self.assertEqual([(i, r['ok'], ch) for i, _, _, r, ch in res], [(0, True, True), (1, False, True)])
+        self.assertEqual(st.bests(), [('min n', 0)])
+        self.assertEqual(st.msgs[0]['submit']['metrics'], {'n': 56})
+        self.assertIn('failed (rejudged)', st.abstract(1))
+        self.assertIn('failed (rejudged) — strict n = 19', st.show(1))
+        # A fresh Store sees the rejudged state
+        st2 = Store(root)
+        st2.refresh()
+        self.assertEqual(st2.bests(), [('min n', 0)])
+        self.assertEqual(st2.msgs[1]['submit']['ok'], False)
+        # Restoring the evaluator brings M1 back on rejudge
+        write(os.path.join(root, 'eval.py'), EVAL)
+        st.rejudge()
+        self.assertEqual(st.bests(), [('min n', 1)])
+
+    def test_rejudge_multitrack(self):
+        root = project('evaluator:\n  a:\n    command: python3 eval.py {path}\n    allow_edit: true\n'
+                       '  b:\n    command: python3 eval.py {path}\n')
+        st = Store(root)
+        f = write(os.path.join(root, 'c.txt'), '55')
+        st.publish('s', 'b', submit=f, track='a')
+        st.publish('s', 'b', submit=f, track='b')
+        with self.assertRaisesRegex(Reject, "Track 'b' does not allow editing"):
+            st.rejudge('b')
+        targets, res = st.rejudge()
+        self.assertEqual(targets, ['a'])
+        self.assertEqual([i for i, *_ in res], [0])
+
 
 class Discovery(unittest.TestCase):
     def test_find_root_walks_up(self):

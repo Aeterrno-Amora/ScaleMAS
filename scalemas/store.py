@@ -22,7 +22,7 @@ Rules, as in the paper (§2.3, App. C.1):
 Beyond the paper: a message may carry a submission, which an evaluator checks before it is published; the
 best submission for each objective heads every search.
 """
-import copy, fcntl, json, math, os, re, shlex, shutil, signal, subprocess, tempfile, threading, time
+import bisect, copy, fcntl, json, math, os, re, shlex, shutil, signal, subprocess, tempfile, threading, time
 from collections import Counter, defaultdict
 import yaml
 
@@ -90,7 +90,8 @@ def parse_tracks(ev):
             if d not in ('min', 'max') or not metric.strip():
                 raise Reject(f'{where}: objective {o!r} must read "min METRIC" or "max METRIC".')
             objs.append((d, metric.strip()))
-        out[str(name)] = dict(command=spec['command'], objectives=objs, timeout=spec.get('timeout', 900))
+        out[str(name)] = dict(command=spec['command'], objectives=objs, timeout=spec.get('timeout', 900),
+                              allow_edit=bool(spec.get('allow_edit', False)))
     return out
 
 
@@ -120,13 +121,15 @@ class Store:
         for d in ('submissions', 'agents'):
             os.makedirs(os.path.join(self.dir, d), exist_ok=True)
         self.file = os.path.join(self.dir, 'messages.jsonl')
+        self.rejudge_file = os.path.join(self.dir, 'rejudges.jsonl')
         open(self.file, 'a').close()
         self.mu = threading.Lock()
-        self.msgs, self.off = [], 0
+        self.msgs, self.off, self.rejudge_off = [], 0, 0
         self.post = defaultdict(dict)       # term -> {id: tf}
         self.dlen, self.total = [], 0
         self.cited_by = defaultdict(list)    # id -> citing ids, ascending
         self.subs = defaultdict(list)        # track -> ids of passed submissions, ascending
+        self.all_subs = defaultdict(list)    # track -> ids of all submissions (including failed rejudges), ascending
 
     # -- paths ---------------------------------------------------------------------------
     def workspace(self, name):
@@ -147,6 +150,10 @@ class Store:
         return os.path.relpath(path, self.root) if path.startswith(self.root + os.sep) else path
 
     # -- reading -------------------------------------------------------------------------
+    def stamp(self):
+        return (os.path.getsize(self.file),
+                os.path.getsize(self.rejudge_file) if os.path.exists(self.rejudge_file) else 0)
+
     def refresh(self):
         with self.mu:
             with open(self.file, 'rb') as f:
@@ -156,6 +163,14 @@ class Store:
             for line in data[:end].splitlines():
                 self._add(json.loads(line))
             self.off += end
+            if os.path.exists(self.rejudge_file):
+                with open(self.rejudge_file, 'rb') as f:
+                    f.seek(self.rejudge_off)
+                    data = f.read()
+                end = data.rfind(b'\n') + 1
+                for line in data[:end].splitlines():
+                    self._apply_rejudge(json.loads(line))
+                self.rejudge_off += end
 
     def _add(self, m):
         i = m['id']
@@ -172,7 +187,36 @@ class Store:
             if g := MSG_RE.match(r):
                 self.cited_by[int(g[1])].append(i)
         if sub:
-            self.subs[sub.get('track', '')].append(i)
+            track = sub.get('track', '')
+            self.all_subs[track].append(i)
+            if sub.get('ok', True):
+                self.subs[track].append(i)
+
+    def _apply_rejudge(self, r):
+        i = r['id']
+        if i >= len(self.msgs) or 'submit' not in self.msgs[i]:
+            return
+        sub = self.msgs[i]['submit']
+        track = sub.get('track', '')
+        subs = self.subs[track]
+        if r['ok']:
+            sub['ok'] = True
+            sub['metrics'] = r.get('metrics') or {}
+            if r.get('summary'):
+                sub['summary'] = r['summary']
+            else:
+                sub.pop('summary', None)
+            if i not in subs:
+                bisect.insort(subs, i)
+        else:
+            sub['ok'] = False
+            sub['metrics'] = {}
+            if r.get('summary'):
+                sub['summary'] = r['summary']
+            else:
+                sub.pop('summary', None)
+            if i in subs:
+                subs.remove(i)
 
     def weight(self, i):
         a, g = self.cfg['search']['alpha'], self.cfg['search']['decay']
@@ -238,8 +282,11 @@ class Store:
         return f'M{i} ({m["author"]}) — {s[:140]}{"…" if len(s) > 140 else ""}'
 
     def submit_line(self, s):
+        tag = f' [{s["track"]}]' if s.get('track') else ''
+        if s.get('ok') is False:
+            return f'submit: {s["path"]}{tag} failed (rejudged)'
         met = ', '.join(f'{k} {num(v)}' for k, v in s['metrics'].items())
-        return f'submit: {s["path"]}{" [" + s["track"] + "]" if s.get("track") else ""} passed{": " + met if met else ""}'
+        return f'submit: {s["path"]}{tag} passed{": " + met if met else ""}'
 
     def abstract(self, i, best=()):
         """What searches show of a message: author, time, subject, submission, refs and citers.  best: objectives it leads."""
@@ -398,3 +445,63 @@ class Store:
                 shutil.rmtree(os.path.dirname(cp), ignore_errors=True)
         self.refresh()
         return i
+
+    def rejudge(self, track=None):
+        """Re-run editable evaluator(s) on all archived submissions for `track` (or all editable tracks if None).
+        Appends changed outcomes to rejudges.jsonl and returns (target_tracks, results) where each result is
+        (id, track, old_sub, new_rec, changed)."""
+        editable = [t for t, s in self.tracks.items() if s['allow_edit']]
+        if not editable:
+            raise Reject('No evaluator track has allow_edit enabled.')
+        if track is None or (track == '' and '' in self.tracks):
+            targets = editable
+        elif track not in self.tracks:
+            raise Reject(f'Unknown track {track!r}; editable tracks: {", ".join(editable)}.')
+        elif not self.tracks[track]['allow_edit']:
+            raise Reject(f'Track {track!r} does not allow editing the evaluator.')
+        else:
+            targets = [track]
+        self.refresh()
+        evaluated = []
+        for t in targets:
+            spec = self.tracks[t]
+            for i in list(self.all_subs.get(t, ())):
+                old = copy.deepcopy(self.msgs[i]['submit'])
+                p = os.path.join(self.root, old['path'])
+                if not os.path.exists(p):
+                    rec = dict(id=i, ok=False, metrics={}, summary=f'submission file {old["path"]} is missing')
+                else:
+                    try:
+                        res = self.run_evaluator(spec, p)
+                    except Reject as e:
+                        if 'timed out after' in str(e):
+                            rec = dict(id=i, ok=False, metrics={}, summary=f'timed out after {spec["timeout"]} s')
+                        else:
+                            raise
+                    else:
+                        if res['ok']:
+                            metrics = res.get('metrics') or {}
+                            if missing := [m for _, m in spec['objectives'] if not isinstance(metrics.get(m), (int, float))]:
+                                raise Reject(f'Rejudge aborted, nothing written: the evaluator passed M{i} ({old["path"]}) '
+                                             f'but reported no number for {", ".join(missing)}: '
+                                             f'{json.dumps(res, ensure_ascii=False)[:1000]}')
+                            rec = dict(id=i, ok=True, metrics=metrics)
+                            if res.get('summary'):
+                                rec['summary'] = str(res['summary'])
+                        else:
+                            rec = dict(id=i, ok=False, metrics={})
+                            if res.get('summary'):
+                                rec['summary'] = str(res['summary'])
+                changed = (old.get('ok', True) != rec['ok'] or old.get('metrics', {}) != rec['metrics']
+                           or old.get('summary', '') != rec.get('summary', ''))
+                evaluated.append((i, t, old, rec, changed))
+        if any(ch for *_, ch in evaluated):
+            now = time.strftime('%Y-%m-%d %H:%M')
+            with open(os.path.join(self.dir, 'lock'), 'w') as lk:
+                fcntl.flock(lk, fcntl.LOCK_EX)
+                with open(self.rejudge_file, 'a') as f:
+                    for _, _, _, rec, ch in evaluated:
+                        if ch:
+                            f.write(json.dumps(dict(rec, time=now, author=self.me), ensure_ascii=False) + '\n')
+            self.refresh()
+        return targets, evaluated
