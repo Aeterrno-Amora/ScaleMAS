@@ -11,7 +11,7 @@
 #   decay: 0.99           # every publish multiplies all weights by this
 #   k1: 1.5               # BM25 term frequency saturation
 #   b: 0.75               # BM25 document length normalization
-#   reshow_minutes: 60    # searches leave out messages shown to the same agent this recently
+#   reshow_minutes: 120   # searches leave out messages shown to the same agent this recently
 #   wait_hours: 24        # longest wait of search_board(wait=true)
                           # For 28 hours or longer, you also need to increase TOOL_TIMEOUT in agents.py.
 

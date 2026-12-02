@@ -6,7 +6,9 @@ A project keeps its state in <root>/.substrate/:
   GOAL.md         the task, written by the human; becomes part of every agent's prompt
   messages.jsonl  the board: one message per line, append only, written under flock; a reader ignores an
                   incomplete last line, so reads need no lock
-  submissions/    M<id>-<name>: the copy of each passed submission that the evaluator ran on
+  submissions/    M<id>-<name>: the copy of each passed submission that the evaluator ran on, and
+                  M<id>-<stem>-eval.json: its latest evaluation (replaced by a rejudge)
+  best.json       the best submission for each objective, and the pid of a running rejudge
   agents/NAME/    per-agent launch files, inbox and log (see agents.py)
 
 Rules, as in the paper (§2.3, App. C.1):
@@ -20,9 +22,10 @@ Rules, as in the paper (§2.3, App. C.1):
 - Ranking: messages with a positive BM25 score, by s_m + BM25 / max BM25 (ties: earlier first).  Weights
   are not shown to agents.
 Beyond the paper: a message may carry a submission, which an evaluator checks before it is published; the
-best submission for each objective heads every search.
+best submission for each objective heads every search.  The message records only the submission's path; its
+results live in the -eval.json beside it, so a rejudge changes them without touching the board.
 """
-import bisect, copy, fcntl, json, math, os, re, shlex, shutil, signal, subprocess, tempfile, threading, time
+import contextlib, copy, fcntl, json, math, os, re, shlex, shutil, signal, subprocess, tempfile, threading, time
 from collections import Counter, defaultdict
 import yaml
 
@@ -32,7 +35,7 @@ USER_CONFIG = os.path.expanduser('~/.config/scalemas/config.yaml')
 
 DEFAULTS = {
     'workspace': 'agents/{name}',
-    'search': {'k': 8, 'alpha': 0.3, 'decay': 0.99, 'k1': 1.5, 'b': 0.75, 'reshow_minutes': 60, 'wait_hours': 24},
+    'search': {'k': 8, 'alpha': 0.3, 'decay': 0.99, 'k1': 1.5, 'b': 0.75, 'reshow_minutes': 120, 'wait_hours': 24},
     'message': {'subject_chars': 400, 'body_chars': 4000, 'max_refs': 32},
     'evaluator': {},
     'agents': {'claude': {'cli': 'claude'}, 'codex': {'cli': 'codex'}, 'agy': {'cli': 'agy'}},
@@ -121,15 +124,14 @@ class Store:
         for d in ('submissions', 'agents'):
             os.makedirs(os.path.join(self.dir, d), exist_ok=True)
         self.file = os.path.join(self.dir, 'messages.jsonl')
-        self.rejudge_file = os.path.join(self.dir, 'rejudges.jsonl')
+        self.best_file = os.path.join(self.dir, 'best.json')
         open(self.file, 'a').close()
         self.mu = threading.Lock()
-        self.msgs, self.off, self.rejudge_off = [], 0, 0
+        self.msgs, self.off = [], 0
         self.post = defaultdict(dict)       # term -> {id: tf}
         self.dlen, self.total = [], 0
         self.cited_by = defaultdict(list)    # id -> citing ids, ascending
-        self.subs = defaultdict(list)        # track -> ids of passed submissions, ascending
-        self.all_subs = defaultdict(list)    # track -> ids of all submissions (including failed rejudges), ascending
+        self.subs = defaultdict(list)        # track -> ids of submissions, ascending
 
     # -- paths ---------------------------------------------------------------------------
     def workspace(self, name):
@@ -149,10 +151,13 @@ class Store:
         """A path as agents should type it: relative to the root when inside it."""
         return os.path.relpath(path, self.root) if path.startswith(self.root + os.sep) else path
 
+    def eval_file(self, path):
+        """Where the evaluation of a submission copy is kept: submissions/M1-v1.cpp -> submissions/M1-v1-eval.json."""
+        return os.path.splitext(os.path.join(self.root, path))[0] + '-eval.json'
+
     # -- reading -------------------------------------------------------------------------
     def stamp(self):
-        return (os.path.getsize(self.file),
-                os.path.getsize(self.rejudge_file) if os.path.exists(self.rejudge_file) else 0)
+        return os.path.getsize(self.file)
 
     def refresh(self):
         with self.mu:
@@ -163,14 +168,6 @@ class Store:
             for line in data[:end].splitlines():
                 self._add(json.loads(line))
             self.off += end
-            if os.path.exists(self.rejudge_file):
-                with open(self.rejudge_file, 'rb') as f:
-                    f.seek(self.rejudge_off)
-                    data = f.read()
-                end = data.rfind(b'\n') + 1
-                for line in data[:end].splitlines():
-                    self._apply_rejudge(json.loads(line))
-                self.rejudge_off += end
 
     def _add(self, m):
         i = m['id']
@@ -187,36 +184,33 @@ class Store:
             if g := MSG_RE.match(r):
                 self.cited_by[int(g[1])].append(i)
         if sub:
-            track = sub.get('track', '')
-            self.all_subs[track].append(i)
-            if sub.get('ok', True):
-                self.subs[track].append(i)
+            self.subs[sub.get('track', '')].append(i)
 
-    def _apply_rejudge(self, r):
-        i = r['id']
-        if i >= len(self.msgs) or 'submit' not in self.msgs[i]:
-            return
-        sub = self.msgs[i]['submit']
-        track = sub.get('track', '')
-        subs = self.subs[track]
-        if r['ok']:
-            sub['ok'] = True
-            sub['metrics'] = r.get('metrics') or {}
-            if r.get('summary'):
-                sub['summary'] = r['summary']
-            else:
-                sub.pop('summary', None)
-            if i not in subs:
-                bisect.insort(subs, i)
-        else:
-            sub['ok'] = False
-            sub['metrics'] = {}
-            if r.get('summary'):
-                sub['summary'] = r['summary']
-            else:
-                sub.pop('summary', None)
-            if i in subs:
-                subs.remove(i)
+    def result(self, i):
+        """The latest evaluation of message i's submission: {ok, metrics, summary?}."""
+        with open(self.eval_file(self.msgs[i]['submit']['path'])) as f:
+            return json.load(f)
+
+    def best_state(self):
+        """best.json: {'rejudging': pid of a running rejudge or None, 'best': {label: {'id', 'metrics'}}}."""
+        try:
+            with open(self.best_file) as f:
+                return json.load(f)
+        except FileNotFoundError:
+            return dict(rejudging=None, best={})
+
+    def rejudging(self, state=None):
+        """Whether a rejudge is running; a rejudge whose process has died does not count."""
+        pid = (state or self.best_state())['rejudging']
+        if not pid:
+            return False
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            pass
+        return True
 
     def weight(self, i):
         a, g = self.cfg['search']['alpha'], self.cfg['search']['decay']
@@ -244,26 +238,26 @@ class Store:
         top = max(rel.values(), default=0)
         return sorted((i for i in rel if rel[i] > 0), key=lambda i: (-(self.weight(i) + rel[i] / top), i))
 
+    def objectives(self, track):
+        """[(label, objective)] of a track; a track without objectives has one, (label, None): newest passed."""
+        return [((f'{track}: ' if track else '') + (' '.join(o) if o else 'newest passed'), o)
+                for o in self.tracks[track]['objectives'] or [None]]
+
     def ordered(self, track, objective=None):
-        """Passed submissions of a track, best first by the objective (min|max, metric); newest first without one."""
-        ids = self.subs.get(track, [])
+        """Passed submissions of a track, best first by the objective (min|max, metric); newest first without one.
+        Reads every evaluation of the track."""
+        res = {i: r for i in self.subs.get(track, ()) if (r := self.result(i))['ok']}
         if objective is None:
-            return ids[::-1]
-        sign, keyed = 1 if objective[0] == 'min' else -1, []
-        for i in ids:
-            if isinstance(v := self.msgs[i]['submit']['metrics'].get(objective[1]), (int, float)):
-                keyed.append((sign * v, i))
-        return [i for _, i in sorted(keyed)]
+            return sorted(res, reverse=True)
+        sign = 1 if objective[0] == 'min' else -1
+        return [i for _, i in sorted((sign * r['metrics'][objective[1]], i) for i, r in res.items())]
 
     def bests(self):
-        """[(label, id)]: the best submission for each objective of each track; for a track without objectives,
-        its newest passed submission."""
-        out = []
-        for t, spec in self.tracks.items():
-            for o in spec['objectives'] or [None]:
-                if ids := self.ordered(t, o):
-                    out.append(((f'{t}: ' if t else '') + (' '.join(o) if o else 'newest passed'), ids[0]))
-        return out
+        """[(label, id)] from best.json, in the order of the config.  During a rejudge, the best among the
+        submissions evaluated so far."""
+        best = self.best_state()['best']
+        self.refresh()            # best.json is written after the messages it names
+        return [(label, best[label]['id']) for t in self.tracks for label, _ in self.objectives(t) if label in best]
 
     def chain(self, i):
         """Ids of message i and everything it rests on through message refs (its evidence chain)."""
@@ -281,19 +275,20 @@ class Store:
         s = m['subject'].replace('\n', ' ')
         return f'M{i} ({m["author"]}) — {s[:140]}{"…" if len(s) > 140 else ""}'
 
-    def submit_line(self, s):
+    def submit_line(self, i, summary=False):
+        """The submission of message i with its latest evaluation; a published submission fails only on rejudge."""
+        s, r = self.msgs[i]['submit'], self.result(i)
         tag = f' [{s["track"]}]' if s.get('track') else ''
-        if s.get('ok') is False:
-            return f'submit: {s["path"]}{tag} failed (rejudged)'
-        met = ', '.join(f'{k} {num(v)}' for k, v in s['metrics'].items())
-        return f'submit: {s["path"]}{tag} passed{": " + met if met else ""}'
+        met = ', '.join(f'{k} {num(v)}' for k, v in r['metrics'].items())
+        out = f'submit: {s["path"]}{tag} ' + (f'passed{": " + met if met else ""}' if r['ok'] else 'failed (rejudged)')
+        return out + (f' — {r["summary"]}' if summary and r.get('summary') else '')
 
     def abstract(self, i, best=()):
         """What searches show of a message: author, time, subject, submission, refs and citers.  best: objectives it leads."""
         m = self.msgs[i]
         out = [f'M{i} ({m["author"]}, {m["time"]}){" [best for " + "; ".join(best) + "]" if best else ""} {m["subject"]}']
         if 'submit' in m:
-            out.append('  ' + self.submit_line(m['submit']))
+            out.append('  ' + self.submit_line(i))
         if m['refs']:
             out.append('  refs: ' + ', '.join(m['refs']))
         if by := self.cited_by.get(i):
@@ -307,8 +302,8 @@ class Store:
         out = [f'=== M{i} · {m["author"]} · {m["time"]}', f'subject: {m["subject"]}', f'body:\n{m["body"]}']
         if m.get('rationale'):
             out.append(f'rationale: {m["rationale"]}')
-        if s := m.get('submit'):
-            out.append(self.submit_line(s) + (f' — {s["summary"]}' if s.get('summary') else ''))
+        if 'submit' in m:
+            out.append(self.submit_line(i, summary=True))
         if m['refs']:
             out.append('refs:\n' + '\n'.join('  ' + (self.brief(int(g[1])) if (g := MSG_RE.match(r)) else r)
                                              for r in m['refs']))
@@ -361,7 +356,7 @@ class Store:
         return subject, body, out
 
     def evaluate(self, path, track=None):
-        """Run a track's evaluator on a fresh copy of `path`.  Returns (submission record, the copy's path); the
+        """Run a track's evaluator on a fresh copy of `path`.  Returns (track, evaluation, the copy's path); the
         copy sits in a private temporary directory under submissions/ until publish renames it."""
         if not self.tracks:
             raise Reject('This project has no evaluator: publish without submit.')
@@ -369,7 +364,6 @@ class Store:
             track = ''
         elif track not in self.tracks:
             raise Reject(f'Rejected, nothing written: a submission needs a track, one of: {", ".join(self.tracks)}.')
-        spec = self.tracks[track]
         p = self.resolve(path)
         if not os.path.exists(p):
             raise Reject(f'Rejected, nothing written: {path} does not exist.')
@@ -381,23 +375,30 @@ class Store:
             else:
                 shutil.copyfile(p, cp)
                 os.chmod(cp, 0o444)
-            res = self.run_evaluator(spec, cp)
+            res = self.judge(self.tracks[track], cp)
             if not res['ok']:
-                raise Reject(f'Rejected, nothing written: the evaluator did not pass {self.disp(p)}: '
-                             f'{res.get("summary") or json.dumps(res, ensure_ascii=False)[:1000]}')
-            metrics = res.get('metrics') or {}
-            if missing := [m for _, m in spec['objectives'] if not isinstance(metrics.get(m), (int, float))]:
-                raise Reject(f'Rejected, nothing written: the evaluator passed {self.disp(p)} but reported no number '
-                             f'for {", ".join(missing)}: {json.dumps(res, ensure_ascii=False)[:1000]}')
+                raise Reject(f'Rejected, nothing written: the evaluator did not pass {self.disp(p)}: {res["summary"]}')
         except BaseException:
             shutil.rmtree(tmp, ignore_errors=True)
             raise
-        sub = dict(metrics=metrics)
-        if track:
-            sub['track'] = track
-        if res.get('summary'):
-            sub['summary'] = str(res['summary'])
-        return sub, cp
+        return track, res, cp
+
+    def judge(self, spec, path):
+        """The evaluation {ok, metrics, summary?} of `path`.  A crash, a timeout or a pass without a number for
+        every objective is a failure, whose summary says what happened."""
+        try:
+            out = self.run_evaluator(spec, path)
+        except Reject as e:
+            return dict(ok=False, metrics={}, summary=str(e))
+        res = dict(ok=bool(out['ok']), metrics=out.get('metrics') or {} if out['ok'] else {})
+        if out.get('summary'):
+            res['summary'] = str(out['summary'])
+        if not res['ok']:
+            res.setdefault('summary', json.dumps(out, ensure_ascii=False)[:1000])
+        elif missing := [m for _, m in spec['objectives'] if not isinstance(res['metrics'].get(m), (int, float))]:
+            return dict(ok=False, metrics={}, summary=f'the evaluator passed it but reported no number for '
+                                                      f'{", ".join(missing)}: {json.dumps(out, ensure_ascii=False)[:1000]}')
+        return res
 
     def run_evaluator(self, spec, path):
         """The JSON object on the evaluator's last stdout line; the command runs in the project root in its own
@@ -410,36 +411,68 @@ class Store:
         except subprocess.TimeoutExpired:
             os.killpg(proc.pid, signal.SIGKILL)
             proc.communicate()
-            raise Reject(f'Rejected, nothing written: the evaluator timed out after {spec["timeout"]} s.')
+            raise Reject(f'the evaluator timed out after {spec["timeout"]} s.')
         try:
             res = json.loads((out.strip().splitlines() or [''])[-1])
             assert isinstance(res, dict) and 'ok' in res
         except (ValueError, AssertionError):
-            raise Reject(f'Rejected, nothing written: the evaluator failed (exit {proc.returncode}).\n'
+            raise Reject(f'the evaluator failed (exit {proc.returncode}).\n'
                          f'stdout tail: {out[-800:]}\nstderr tail: {err[-1200:]}')
         return res
+
+    # -- writing -------------------------------------------------------------------------
+    @contextlib.contextmanager
+    def lock(self):
+        """The project's write lock: held to append to messages.jsonl and to write evaluations and best.json."""
+        with open(os.path.join(self.dir, 'lock'), 'w') as lk:
+            fcntl.flock(lk, fcntl.LOCK_EX)
+            yield
+
+    def write_json(self, path, obj):
+        """Atomic replace, so readers need no lock; the caller holds the lock."""
+        with open(path + '.tmp', 'w') as f:
+            json.dump(obj, f, ensure_ascii=False)
+        os.replace(path + '.tmp', path)
+
+    def improve_best(self, state, i, track, res):
+        """Make submission i the best of `state` for each objective of its track it beats (ties: earlier first)."""
+        if not res['ok']:
+            return
+        for label, o in self.objectives(track):
+            cur = state['best'].get(label)
+            if o is None:
+                better = cur is None or i > cur['id']
+            else:
+                sign = 1 if o[0] == 'min' else -1
+                better = cur is None or (sign * res['metrics'][o[1]], i) < (sign * cur['metrics'][o[1]], cur['id'])
+            if better:
+                state['best'][label] = dict(id=i, metrics=res['metrics'])
 
     def publish(self, subject, body, refs=(), submit=None, track=None):
         """Append a message; returns its id.  With `submit`, the path is evaluated first (see evaluate) and the
         message is published only if it passes, keeping the evaluated copy as submissions/M<id>-<name>, which
-        becomes the submission's path."""
+        becomes the submission's path, and its evaluation beside it."""
         self.refresh()
         self.check(subject, body, refs)          # fail before a long evaluation
-        sub, cp = self.evaluate(submit, track) if submit else (None, None)
+        track, res, cp = self.evaluate(submit, track) if submit else (None, None, None)
         try:
-            with open(os.path.join(self.dir, 'lock'), 'w') as lk:
-                fcntl.flock(lk, fcntl.LOCK_EX)
+            with self.lock():
                 self.refresh()
                 subject, body, refs = self.check(subject, body, refs)
                 i = len(self.msgs)
                 m = dict(id=i, time=time.strftime('%Y-%m-%d %H:%M'), author=self.me,
                          model=os.environ.get('SCALEMAS_MODEL', ''), subject=subject, body=body, refs=refs)
-                if sub:
+                if cp:
                     final = os.path.join(self.dir, 'submissions', f'M{i}-{os.path.basename(cp)}')
                     os.replace(cp, final)
-                    m['submit'] = dict(path=self.disp(final), **sub)
+                    self.write_json(self.eval_file(final), res)
+                    m['submit'] = dict(path=self.disp(final), **({'track': track} if track else {}))
                 with open(self.file, 'a') as f:
                     f.write(json.dumps(m, ensure_ascii=False) + '\n')
+                if cp:
+                    state = self.best_state()
+                    self.improve_best(state, i, track, res)
+                    self.write_json(self.best_file, state)
         finally:
             if cp:
                 shutil.rmtree(os.path.dirname(cp), ignore_errors=True)
@@ -447,9 +480,10 @@ class Store:
         return i
 
     def rejudge(self, track=None):
-        """Re-run editable evaluator(s) on all archived submissions for `track` (or all editable tracks if None).
-        Appends changed outcomes to rejudges.jsonl and returns (target_tracks, results) where each result is
-        (id, track, old_sub, new_rec, changed)."""
+        """Re-run editable evaluator(s) on all archived submissions of `track` (default: every editable track),
+        oldest first, replacing each evaluation as it finishes.  The tracks' bests are cleared at the start and
+        rebuilt as evaluations come in, while best.json names this process as rejudging; submissions published
+        meanwhile are not rejudged.  Returns (tracks, [(id, track, old evaluation, new evaluation)])."""
         editable = [t for t, s in self.tracks.items() if s['allow_edit']]
         if not editable:
             raise Reject('No evaluator track has allow_edit enabled.')
@@ -462,46 +496,32 @@ class Store:
         else:
             targets = [track]
         self.refresh()
-        evaluated = []
-        for t in targets:
-            spec = self.tracks[t]
-            for i in list(self.all_subs.get(t, ())):
-                old = copy.deepcopy(self.msgs[i]['submit'])
-                p = os.path.join(self.root, old['path'])
-                if not os.path.exists(p):
-                    rec = dict(id=i, ok=False, metrics={}, summary=f'submission file {old["path"]} is missing')
-                else:
-                    try:
-                        res = self.run_evaluator(spec, p)
-                    except Reject as e:
-                        if 'timed out after' in str(e):
-                            rec = dict(id=i, ok=False, metrics={}, summary=f'timed out after {spec["timeout"]} s')
-                        else:
-                            raise
-                    else:
-                        if res['ok']:
-                            metrics = res.get('metrics') or {}
-                            if missing := [m for _, m in spec['objectives'] if not isinstance(metrics.get(m), (int, float))]:
-                                raise Reject(f'Rejudge aborted, nothing written: the evaluator passed M{i} ({old["path"]}) '
-                                             f'but reported no number for {", ".join(missing)}: '
-                                             f'{json.dumps(res, ensure_ascii=False)[:1000]}')
-                            rec = dict(id=i, ok=True, metrics=metrics)
-                            if res.get('summary'):
-                                rec['summary'] = str(res['summary'])
-                        else:
-                            rec = dict(id=i, ok=False, metrics={})
-                            if res.get('summary'):
-                                rec['summary'] = str(res['summary'])
-                changed = (old.get('ok', True) != rec['ok'] or old.get('metrics', {}) != rec['metrics']
-                           or old.get('summary', '') != rec.get('summary', ''))
-                evaluated.append((i, t, old, rec, changed))
-        if any(ch for *_, ch in evaluated):
-            now = time.strftime('%Y-%m-%d %H:%M')
-            with open(os.path.join(self.dir, 'lock'), 'w') as lk:
-                fcntl.flock(lk, fcntl.LOCK_EX)
-                with open(self.rejudge_file, 'a') as f:
-                    for _, _, _, rec, ch in evaluated:
-                        if ch:
-                            f.write(json.dumps(dict(rec, time=now, author=self.me), ensure_ascii=False) + '\n')
-            self.refresh()
-        return targets, evaluated
+        with self.lock():
+            state = self.best_state()
+            if self.rejudging(state):
+                raise Reject(f'A rejudge is already running (pid {state["rejudging"]}); wait for it to finish.')
+            state['rejudging'] = os.getpid()
+            for t in targets:
+                for label, _ in self.objectives(t):
+                    state['best'].pop(label, None)
+            self.write_json(self.best_file, state)
+        out = []
+        try:
+            for t in targets:
+                for i in list(self.subs.get(t, ())):
+                    p = os.path.join(self.root, self.msgs[i]['submit']['path'])
+                    new = self.judge(self.tracks[t], p) if os.path.exists(p) else \
+                        dict(ok=False, metrics={}, summary=f'the submission {self.disp(p)} is missing.')
+                    with self.lock():
+                        old = self.result(i)
+                        self.write_json(self.eval_file(p), new)
+                        state = self.best_state()
+                        self.improve_best(state, i, t, new)
+                        self.write_json(self.best_file, state)
+                    out.append((i, t, old, new))
+        finally:
+            with self.lock():
+                state = self.best_state()
+                state['rejudging'] = None
+                self.write_json(self.best_file, state)
+        return targets, out

@@ -87,9 +87,9 @@ class Server(unittest.TestCase):
         self.assertIn('1 of 2 matching messages:\nM0 (human, ', out)
         self.assertNotIn('body', out)                              # abstracts only
         self.assertTrue(c.tool('visit_messages', ids=['M0']).startswith('=== M0 · human · '))
-        out = c.tool('search_board', query='tested')               # shown within the hour: ids only
+        out = c.tool('search_board', query='tested')               # shown recently: ids only
         self.assertIn('Still best, shown to you recently: M1 for min n', out)
-        self.assertIn('All 2 matching messages were shown to you in the past 60 minutes: M0, M1', out)
+        self.assertIn('All 2 matching messages were shown to you in the past 120 minutes: M0, M1', out)
         c.close()
 
     def test_tracks_and_missing_project(self):
@@ -150,7 +150,25 @@ class Server(unittest.TestCase):
         rid = c.send('tools/call', dict(name='search_board', arguments=dict(query='primes', wait=True)))
         subprocess.run([BIN, '--project', root, 'publish', '--subject', 'I have built a candidate', '--body', 'b',
                         '--submit', 'c.txt'], cwd=root, check=True, capture_output=True, env=dict(os.environ, SCALEMAS_AGENT='a2'))
-        self.assertIn('wait_result: M4 is a best submission new to you (min n).', c.result(rid)['content'][0]['text'])
+        self.assertIn('wait_result: M4 is a new best submission (min n).', c.result(rid)['content'][0]['text'])
+
+        with st.lock():                     # as a rejudge by this test process starts: bests cleared
+            st.write_json(st.best_file, dict(rejudging=os.getpid(), best={}))
+        self.assertIn('Best submissions (rejudging): none rejudged yet.', c.tool('search_board', query='candidate'))
+        write(os.path.join(root, 'c.txt'), '1234')
+        rid = c.send('tools/call', dict(name='search_board', arguments=dict(query='primes', wait=True)))
+        subprocess.run([BIN, '--project', root, 'publish', '--subject', 'I have built a better candidate', '--body', 'b',
+                        '--submit', 'c.txt'], cwd=root, check=True, capture_output=True, env=dict(os.environ, SCALEMAS_AGENT='a2'))
+        time.sleep(3)
+        self.assertNotIn(rid, c.got)                               # bests do not wake during a rejudge
+        self.assertIn('Best submissions (rejudging):\nM5 ', subprocess.run(
+            [BIN, '--project', root, 'search', 'candidate'], check=True, capture_output=True, text=True).stdout)
+        with st.lock():
+            st.write_json(st.best_file, dict(st.best_state(), rejudging=None))
+        time.sleep(3)
+        self.assertNotIn(rid, c.got)                               # nor does the rejudge finishing
+        publish_as(root, 'a2', 'I have measured roots')          # the next check finds M5
+        self.assertIn('wait_result: M5 is a new best submission (min n).', c.result(rid)['content'][0]['text'])
 
         c.send('tools/call', dict(name='search_board', arguments=dict(query='primes', wait=True)))
         t = time.time()

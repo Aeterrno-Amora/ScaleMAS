@@ -74,7 +74,8 @@ def render_prompt(store, name, rec):
                     ('editable_evaluators', bool(editable)), ('loop', rec.get('mode') == 'loop'), ('brief', bool(brief))):
         t = re.sub(r'\{\{#%s\}\}(.*?)\{\{/%s\}\}' % (tag, tag), lambda m: m[1] if on else '', t, flags=re.S)
     vals = dict(names, goal=goal, brief=brief, objectives=objectives, tracks=', '.join(f'"{x}"' for x in tracks),
-                editable_evaluators=editable_evaluators, wait_hours=str(store.cfg['search']['wait_hours']))
+                editable_evaluators=editable_evaluators, wait_hours=str(store.cfg['search']['wait_hours']),
+                reshow_minutes=str(store.cfg['search']['reshow_minutes']))
     return re.sub(r'\{\{(\w+)\}\}', lambda m: vals[m[1]], t)
 
 

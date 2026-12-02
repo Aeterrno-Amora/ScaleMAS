@@ -1,5 +1,5 @@
 """Store: publish rules, citation weight and ranking, evaluator and submissions, project discovery."""
-import os, stat, sys, tempfile, time, unittest
+import os, stat, subprocess, sys, tempfile, time, unittest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from scalemas import store  # noqa: E402
@@ -117,9 +117,11 @@ class Evaluator(unittest.TestCase):
         self.assertEqual(self.sub('55'), 0)
         self.assertEqual(self.sub('19', 'M0 was 55', ['M0']), 1)
         self.sub('118')
-        self.assertEqual(sorted(os.listdir(os.path.join(st.dir, 'submissions'))), ['M0-c55.txt', 'M1-c19.txt', 'M2-c118.txt'])
-        self.assertEqual(st.msgs[1]['submit'], dict(path=f'{SUBDIR}/submissions/M1-c19.txt', metrics=dict(n=19, digits=2),
-                                                     summary='n = 19'))
+        self.assertEqual(sorted(os.listdir(os.path.join(st.dir, 'submissions'))),
+                         ['M0-c55-eval.json', 'M0-c55.txt', 'M1-c19-eval.json', 'M1-c19.txt', 'M2-c118-eval.json', 'M2-c118.txt'])
+        self.assertEqual(st.msgs[1]['submit'], dict(path=f'{SUBDIR}/submissions/M1-c19.txt'))
+        self.assertEqual(st.result(1), dict(ok=True, metrics=dict(n=19, digits=2), summary='n = 19'))
+        self.assertEqual(st.best_state(), dict(rejudging=None, best={'min n': dict(id=1, metrics=dict(n=19, digits=2))}))
         self.assertFalse(os.stat(os.path.join(self.root, st.msgs[1]['submit']['path'])).st_mode & stat.S_IWUSR)
         self.assertEqual(st.bests(), [('min n', 1)])
         self.assertEqual(st.ordered('', ('min', 'n')), [1, 0, 2])
@@ -169,20 +171,43 @@ class Evaluator(unittest.TestCase):
               'ok = s.isdigit() and sum(map(int, s)) == 10 and int(s) >= 50\n'
               'print(json.dumps(dict(ok=ok, metrics=dict(n=int(s) + 1) if ok else {}, summary="strict n = " + s)))\n')
         _, res = st.rejudge()
-        self.assertEqual([(i, r['ok'], ch) for i, _, _, r, ch in res], [(0, True, True), (1, False, True)])
+        self.assertEqual([(i, r['ok'], old != r) for i, _, old, r in res], [(0, True, True), (1, False, True)])
         self.assertEqual(st.bests(), [('min n', 0)])
-        self.assertEqual(st.msgs[0]['submit']['metrics'], {'n': 56})
+        self.assertEqual(st.result(0)['metrics'], {'n': 56})
         self.assertIn('failed (rejudged)', st.abstract(1))
         self.assertIn('failed (rejudged) — strict n = 19', st.show(1))
-        # A fresh Store sees the rejudged state
-        st2 = Store(root)
-        st2.refresh()
-        self.assertEqual(st2.bests(), [('min n', 0)])
-        self.assertEqual(st2.msgs[1]['submit']['ok'], False)
-        # Restoring the evaluator brings M1 back on rejudge
+        self.assertEqual(Store(root).bests(), [('min n', 0)])         # a fresh Store sees the rejudged state
+        self.assertFalse(st.rejudging())
+        # Restoring the evaluator brings M1 back on rejudge; a crash or a missing file fails a submission
         write(os.path.join(root, 'eval.py'), EVAL)
-        st.rejudge()
+        st.publish('try crash', 'b', submit=write(os.path.join(root, 'c3.txt'), '1234'))
+        os.chmod(cp := os.path.join(root, st.msgs[2]['submit']['path']), 0o644)
+        write(cp, 'crash')
+        _, res = st.rejudge()
+        self.assertEqual([r['ok'] for *_, r in res], [True, True, False])
+        self.assertIn('the evaluator failed (exit 3)', st.result(2)['summary'])
         self.assertEqual(st.bests(), [('min n', 1)])
+
+    def test_rejudging(self):
+        """A rejudge clears its tracks' bests and rebuilds them as it goes; one runs at a time."""
+        st = Store(project('evaluator:\n  command: python3 eval.py {path}\n  objectives: [min n]\n  allow_edit: true\n'))
+        st.publish('try 55', 'b', submit=write(os.path.join(st.root, 'c.txt'), '55'))
+        with st.lock():
+            st.write_json(st.best_file, dict(rejudging=os.getpid(), best={}))     # this process is rejudging
+        self.assertTrue(st.rejudging())
+        with self.assertRaisesRegex(Reject, 'already running'):
+            st.rejudge()
+        st.publish('try 19', 'b', submit=write(os.path.join(st.root, 'c.txt'), '19'))
+        self.assertEqual(st.bests(), [('min n', 1)])          # published during the rejudge
+        st.publish('try 46', 'b', submit=write(os.path.join(st.root, 'c.txt'), '46'))
+        self.assertEqual(st.bests(), [('min n', 1)])
+        dead = subprocess.Popen(['true'])
+        dead.wait()
+        with st.lock():
+            st.write_json(st.best_file, dict(rejudging=dead.pid, best={}))
+        self.assertFalse(st.rejudging())                      # its process died
+        st.rejudge()
+        self.assertEqual(st.best_state(), dict(rejudging=None, best={'min n': dict(id=1, metrics=dict(n=19, digits=2))}))
 
     def test_rejudge_multitrack(self):
         root = project('evaluator:\n  a:\n    command: python3 eval.py {path}\n    allow_edit: true\n'

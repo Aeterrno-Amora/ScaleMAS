@@ -76,14 +76,14 @@ def table(st, ids):
 
 
 def best(st, n):
-    out = []
-    for t, spec in st.tracks.items():
-        for o in spec['objectives'] or [None]:
-            out.append((f'{t}: ' if t else '') + (' '.join(o) if o else 'newest passed') + ':')
+    out = ['A rejudge is running: some results are from the old evaluator.'] if st.rejudging() else []
+    for t in st.tracks:
+        for label, o in st.objectives(t):
+            out.append(label + ':')
             for i in st.ordered(t, o)[:n]:
-                s = st.msgs[i]['submit']
                 out.append(f'  M{i:<4} {st.msgs[i]["time"]} {st.msgs[i]["author"]:<6} '
-                           + ', '.join(f'{k} {num(v)}' for k, v in s['metrics'].items()) + f'  {s["path"]}')
+                           + ', '.join(f'{k} {num(v)}' for k, v in st.result(i)['metrics'].items())
+                           + f'  {st.msgs[i]["submit"]["path"]}')
     return '\n'.join(out) or 'This project has no evaluator.'
 
 
@@ -233,7 +233,7 @@ def main(argv=None):
                         cites['self' if st.msgs[int(g[1])]['author'] == m['author'] else 'other'] += 1
             print(f'{len(st.msgs)} messages\nby author: {dict(by)}\nby model: {dict(models)}\n'
                   f'citations of own / others\' messages: {cites["self"]} / {cites["other"]}\n'
-                  f'passed submissions: { {t or "(single track)": len(v) for t, v in st.subs.items()} }')
+                  f'passed submissions: { {t or "(single track)": len(st.ordered(t)) for t in st.tracks} }')
         elif a.cmd == 'chain':
             g = MSG_RE.match(a.id) or MSG_RE.match('M' + a.id)
             print(table(st, st.chain(int(g[1]))))

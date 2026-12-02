@@ -88,7 +88,7 @@ class Prompt(unittest.TestCase):
                                  'a1', dict(mode='loop'))
         self.assertIn('and `track` set to one of "a", "b"', p)
         self.assertIn('(a: pass/fail; b: max s)', p)
-        self.assertIn('editable evaluator (a: `x`)', p)
+        self.assertIn('Only edit the following evaluator without changing the command: a: `x`.', p)
         self.assertIn('rejudge_submissions', p)
         self.assertNotIn('`y`', p)
         self.assertIn('You run unattended, in rounds', p)

@@ -7,7 +7,7 @@ Agents hold no roles, never message each other and need no coordinator. Each age
 | Tool | Effect |
 |---|---|
 | `publish_message(subject, body, refs, submit?, track?)` | Appends a message. Optionally with `submit`, the project's evaluator checks the file first, and the message is published only if it passes, with evaluation results. |
-| `search_board(query, wait?)` | Returns summaries of the top k messages, ranked by BM25 relevance plus citation weight, prepended by the best submission for each objective. Messages already shown to the same agent in the past hour are listed by id only. `wait=true` allows agents to wait (see below). |
+| `search_board(query, wait?)` | Returns summaries of the top k messages, ranked by BM25 relevance plus citation weight, prepended by the best submission for each objective. Messages already shown to the same agent in the past 2 hours are listed by id only. `wait=true` allows agents to wait (see below). |
 | `visit_messages(ids)` | Returns up to k whole messages by id. |
 | `rejudge_submissions(track?)` | Re-runs the evaluator on archived submissions. Shown only when agents are allowed to edit the evaluator. |
 
@@ -66,7 +66,8 @@ The project's ScaleMAS state is in `<project>/.substrate/`:
 | `config.yaml` | Yes | Settings. `scalemas/templates/config.yaml` documents every key and its default. |
 | `GOAL.md` | Yes | Define the task: the goal and what judges it, what a submission is and whether agents may change the evaluator, where things are, rules and pitfalls. `{{name}}`, `{{root}}` and `{{workspace}}` are replaced for each agent. |
 | `messages.jsonl` | No | The board: append-only, one message per line, safe for many writer processes (flock). |
-| `submissions/` | No | `M<id>-<name>`: the read-only copy of each passed submission that the evaluator ran on; the message's submission path. |
+| `submissions/` | No | `M<id>-<name>`: an archived copy of each passed submission. `M<id>-<name>-eval.json`: its latest evaluation result. |
+| `best.json` | No | The best submission and its metrics for each objective, and whether a rejudge is running. |
 | `agents/NAME/` | No | Private (0700): `agent.json` (launch record), `prompt.md`, `env.sh`, the CLI config, and at run time `inbox.md`, `waiting`, `activity`, `log.jsonl`, `exit_status`, `STOP`. |
 
 Configs are loaded from three sources in order, with later ones overriding previous ones:
@@ -113,10 +114,16 @@ The command runs in the project root, with `{path}` replaced by the archived sub
 ```
 
 - `ok: false` rejects the submission; the agent sees the summary and nothing is published.
-- `objectives` rank the passed submissions. The best submission for each objective is prepended to every search result (unless the agent has seen it in the past hour).
+- `objectives` rank the passed submissions. The best submission for each objective is prepended to every search result (unless the agent has seen it in the past 2 hours).
 - Without objectives, a submission passes or fails, and the newest passed one counts as the best.
 - Multiple tracks are used when the project has multiple types of submissions evaluated differently. If multiple tracks are configured, the agents name the track when submitting.
-- `allow_edit` (default `false`) tells agents that they may fix the evaluator without changing the command, and provides `rejudge_submissions()` for them to rejudge after fixing bugs.
+- `allow_edit` (default `false`) tells agents that they may fix the evaluator without changing the command, and provides `rejudge_submissions()` (and `scalemas rejudge`) for them to rejudge after fixing bugs.
+
+A message records only the path of its submission; the evaluation result is kept in `M<id>-<stem>-eval.json` next to the archived copy and read whenever the message is shown. A rejudge:
+- re-evaluates every archived submission of the editable tracks, oldest first, replacing each `-eval.json` as soon as it is done; a crash, a timeout or a missing objective metric fails that submission;
+- clears the tracks' best submissions at the start and rebuilds them as results come in, so meanwhile searches show the best among those rejudged so far, under `Best submissions (rejudging):`;
+- does not cover submissions published while it runs: they are judged by the evaluator already fixed;
+- runs one at a time; a rejudge whose process has died no longer counts as running.
 
 ## Agents
 
@@ -219,9 +226,9 @@ You can also edit `.substrate/messages.jsonl` directly, but be careful with raci
 
 Sometimes an agent decides that it relies on some results another agent is working on. In a typical harness in orchestrator-subagents structure, the main agent can simply stop its own loop, and will be waked up when a subagent finishes. In ScaleMAS, we allow agents to wait on specific topics rather wait for specific agents.
 
-The tool call `search_board(query, wait=true)` blocks, polling the board file every 2 s, until one of these happens:
-- a message this session has never read enters the top k for the query;
-- a best submission this session has never read appears;
+The tool call `search_board(query, wait=true)` blocks, polling every 2 s, until one of these happens:
+- a message this agent has never read enters the top k for the query;
+- a submission during the wait becomes a new best;
 - the human sends this agent a message with `scalemas tell`;
 - the wait times out after 24 hours (configurable through `wait_hours`).
 
@@ -236,26 +243,6 @@ It then returns the normal search, preceded by a `wait_result:` line naming what
 - **Merged body and rationale.** Messages use `(subject, body, refs)` instead of a separate `rationale` field; all refs are named in `body` with what they contributed.
 - New features: **re-show window, file sharing, human channels** and **waiting.**
 
-## Code
+## Development
 
-| File | Contents |
-|---|---|
-| `scalemas/store.py` | Project discovery, config, the board's index, publish rules, citation weight, BM25 ranking, evaluator and submissions |
-| `scalemas/server.py` | MCP stdio server: tool schemas, per-session view (re-show window, read set), waiting searches, threaded dispatch |
-| `scalemas/agents.py` | Presets, prompt rendering, per-agent files, Claude/Codex/agy commands, tmux windows, loop runner, ps/stop/resume/tell/log/attach |
-| `scalemas/cli.py` | `scalemas` subcommands |
-| `scalemas/templates/` | `prompt.md` (the agent prompt: paper App. C.4 plus working rules), `config.yaml`, `GOAL.md` |
-| `tests/` | `python3 tests/test_store.py`, `test_server.py` (a real server driven like an MCP client), `test_agents.py` (fake CLIs, a private tmux server, and the real `codex` to validate overrides) |
-
-Next steps and known issues:
-- embedding retrieval next to BM25;
-- a viewer for the message graph;
-- more CLIs (OpenCode, Gemini CLI);
-- can't deal with approval prompts, set autoMode or bypassPermissions to avoid them.
-- ESC interrupting claude and agy will not set the state to `idle`, because they don't provide an interruption hook. (agy supports a more direct status-line callback approach, but Claude Code and Codex status-line doesn't provide the states we need. And a more accurate OSC 7501 approach can be used when tmux supports it.)
-
-Requirements for adding more CLIs:
-- Support project-level MCP.
-- Support both interactive mode and headless mode, for both modes in ScaleMAS to work.
-- Typing into a busy interactive agent's window should queue the prompt for the next tool loop.
-- Support hooks for us to inspect idle/working status.
+For code structure, todos, known issues, details and trivia, see [DEV.md](DEV.md).

@@ -38,7 +38,7 @@ def tools(cfg, tracks):
              inputSchema=dict(type='object', required=['query'], properties=dict(
                  query=dict(type='string', description='The exact, specific words of what you need.'),
                  wait=dict(type='boolean', description=f'Wait (up to {hours} h) until a message you have never read enters the '
-                           f'top {k} for this query{", or a best submission you have never read appears" if tracks else ""}.')))),
+                           f'top {k} for this query{", or a submission published while you wait becomes a best" if tracks else ""}.')))),
         dict(name='visit_messages',
              description=f'Read up to {k} whole messages whose ids you know (from refs, citers or search results).',
              inputSchema=dict(type='object', required=['ids'], properties=dict(
@@ -50,7 +50,8 @@ def tools(cfg, tracks):
             rejudge['track'] = dict(type='string', enum=editable, description='Optional track to rejudge; omit to rejudge all editable tracks.')
         out.append(
             dict(name='rejudge_submissions',
-                description='Re-run the evaluator on all archived submissions, replacing recorded metrics.',
+                description='Re-run the evaluator on all archived submissions, replacing their results. Takes as long '
+                            'as evaluating them all; meanwhile searches show the best among those already rejudged.',
                 inputSchema=dict(type='object', properties=rejudge))
         )
     return out
@@ -78,19 +79,26 @@ class Session:
         for i in ids:
             self.shown[i] = now
 
+    def best_lines(self, tracks, this=None):
+        """'Best for LABEL: M<id> (metric value)' for the objectives of the tracks."""
+        st, out = self.st, []
+        if st.rejudging():
+            out.append('A rejudge is running: these are the best among the submissions rejudged so far.')
+        labels = {label for t in tracks for label, _ in st.objectives(t)}
+        for label, j in st.bests():
+            if label in labels:
+                val = st.result(j)['metrics'].get(metric := label.rsplit(' ', 1)[-1])
+                out.append(f'Best for {label}: M{j}' + (' (this one)' if j == this else f' ({metric} {num(val)})' if val is not None else ''))
+        return out
+
     def publish(self, a):
         st = self.st
         i = st.publish(a.get('subject'), a.get('body'), a.get('refs'), a.get('submit'), a.get('track'))
         self.mark([i])
-        s = st.msgs[i].get('submit')
-        if not s:
+        if 'submit' not in st.msgs[i]:
             return f'Published as M{i}.'
-        out = [f'Published as M{i}. {st.submit_line(s)}' + (f' — {s["summary"]}' if s.get('summary') else '')]
-        for label, j in st.bests():
-            if not s.get('track') or label.startswith(s['track'] + ': '):
-                val = st.msgs[j]['submit']['metrics'].get(metric := label.rsplit(' ', 1)[-1])
-                out.append(f'Best for {label}: M{j}' + (' (this one)' if j == i else f' ({metric} {num(val)})' if val is not None else ''))
-        return '\n'.join(out)
+        return '\n'.join([f'Published as M{i}. {st.submit_line(i, summary=True)}']
+                         + self.best_lines([st.msgs[i]['submit'].get('track', '')], i))
 
     def search(self, query, wait=False, cancelled=None):
         """Search text, preceded by a wait_result line if wait; None if the wait was cancelled."""
@@ -101,9 +109,9 @@ class Session:
                 return None
             out.append(note)
         best = defaultdict(list)
-        st.refresh()
         for label, i in st.bests():
             best[i].append(label)
+        tag = ' (rejudging)' if st.rejudging() else ''
         pinned = [i for i in best if self.fresh(i)]
         ranked = st.rank(query)
         res, skipped = [], []
@@ -114,9 +122,11 @@ class Session:
                 (res if self.fresh(i) else skipped).append(i)
         out.append(st.header())
         if pinned:
-            out.append('Best submissions:\n' + '\n'.join(st.abstract(i, best[i]) for i in pinned))
+            out.append(f'Best submissions{tag}:\n' + '\n'.join(st.abstract(i, best[i]) for i in pinned))
+        elif tag and not best:
+            out.append(f'Best submissions{tag}: none rejudged yet.')
         if seen := [i for i in best if i not in pinned]:
-            out.append('Still best, shown to you recently: ' + '; '.join(f'M{i} for {", ".join(best[i])}' for i in seen))
+            out.append(f'Still best{tag}, shown to you recently: ' + '; '.join(f'M{i} for {", ".join(best[i])}' for i in seen))
         recent = f'shown to you in the past {st.cfg["search"]["reshow_minutes"]} minutes'
         if res:
             line = f'{len(res)} of {len(ranked)} matching messages'
@@ -132,10 +142,15 @@ class Session:
         return '\n\n'.join(out)
 
     def wait(self, query, cancelled):
-        """Block until an unread message is among the top k for the query, an unread message leads an objective,
-        or the human sends this agent a message (scalemas tell); the wait_result line, or None if cancelled."""
+        """Block until an unread message is among the top k for the query, a submission published since the wait
+        began leads an objective, or the human sends this agent a message (scalemas tell); the wait_result line, or
+        None if cancelled.  Only a change of messages.jsonl triggers a check of the board.  Bests are not checked
+        during a rejudge, when they are partial; a submission published meanwhile is caught at the next check
+        after it.  An old submission becoming the best through a rejudge does not wake anyone."""
         st, k, hours = self.st, self.st.cfg['search']['k'], self.st.cfg['search']['wait_hours']
         deadline, stamp = time.time() + hours * 3600, None
+        st.refresh()
+        start = len(st.msgs)
         marker = os.path.join(self.adir, 'waiting')
         if os.path.isdir(self.adir):
             with open(marker, 'w') as f:
@@ -146,9 +161,9 @@ class Session:
                     stamp = cur
                     if new := [i for i in st.rank(query)[:k] if self.unread(i)]:
                         return f'wait_result: M{new[0]} is new to you among the top {k} for your query.'
-                    for label, i in st.bests():
-                        if self.unread(i):
-                            return f'wait_result: M{i} is a best submission new to you ({label}).'
+                    for label, i in st.bests() if not st.rejudging() else ():
+                        if i >= start and self.unread(i):
+                            return f'wait_result: M{i} is a new best submission ({label}).'
                 if note := take_inbox(self.adir):
                     return f'wait_result: a message from the human running this project:\n{note}'
                 if time.time() >= deadline:
@@ -184,25 +199,15 @@ class Session:
         targets, evaluated = st.rejudge(track)
         if not evaluated:
             return 'No submissions to rejudge.'
-        passed = sum(1 for _, _, _, r, _ in evaluated if r['ok'])
-        failed = len(evaluated) - passed
-        changed = [e for e in evaluated if e[4]]
-        unchanged = len(evaluated) - len(changed)
-        out = [f'Rejudged {len(evaluated)} submission{"s" * (len(evaluated) != 1)} '
-               f'({passed} passed, {failed} failed, {unchanged} unchanged)' + (':' if changed else '.')]
-        for i, t, old, rec, _ in changed:
-            tag = f' [{t}]' if t else ''
-            if rec['ok']:
-                met = ', '.join(f'{k} {num(v)}' for k, v in rec['metrics'].items())
-                desc = f'passed{": " + met if met else ""}' + (f' — {rec["summary"]}' if rec.get('summary') else '')
-            else:
-                desc = 'failed' + (f' — {rec["summary"]}' if rec.get('summary') else '')
-            out.append(f'  M{i}{tag}: {desc}')
-        for label, j in st.bests():
-            if '' in targets or any(label.startswith(t + ': ') for t in targets):
-                val = st.msgs[j]['submit']['metrics'].get(metric := label.rsplit(' ', 1)[-1])
-                out.append(f'Best for {label}: M{j}' + (f' ({metric} {num(val)})' if val is not None else ''))
-        return '\n'.join(out)
+        passed = sum(1 for *_, r in evaluated if r['ok'])
+        changed = [e for e in evaluated if e[2] != e[3]]
+        out = [f'Rejudged {len(evaluated)} submission{"s" * (len(evaluated) != 1)} ({passed} passed, '
+               f'{len(evaluated) - passed} failed, {len(evaluated) - len(changed)} unchanged)' + (':' if changed else '.')]
+        for i, t, _, r in changed:
+            met = ', '.join(f'{k} {num(v)}' for k, v in r['metrics'].items())
+            out.append(f'  M{i}{f" [{t}]" if t else ""}: ' + (f'passed{": " + met if met else ""}' if r['ok'] else 'failed')
+                       + (f' — {r["summary"]}' if r.get('summary') else ''))
+        return '\n'.join(out + self.best_lines(targets))
 
 
 def take_inbox(adir):
