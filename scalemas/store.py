@@ -245,12 +245,16 @@ class Store:
 
     def ordered(self, track, objective=None):
         """Passed submissions of a track, best first by the objective (min|max, metric); newest first without one.
-        Reads every evaluation of the track."""
+        Reads every evaluation of the track; a submission without a number for the objective (judged before the
+        objective was configured) is left out."""
         res = {i: r for i in self.subs.get(track, ()) if (r := self.result(i))['ok']}
         if objective is None:
             return sorted(res, reverse=True)
-        sign = 1 if objective[0] == 'min' else -1
-        return [i for _, i in sorted((sign * r['metrics'][objective[1]], i) for i, r in res.items())]
+        sign, keyed = 1 if objective[0] == 'min' else -1, []
+        for i, r in res.items():
+            if isinstance(v := r['metrics'].get(objective[1]), (int, float)):
+                keyed.append((sign * v, i))
+        return [i for _, i in sorted(keyed)]
 
     def bests(self):
         """[(label, id)] from best.json, in the order of the config.  During a rejudge, the best among the

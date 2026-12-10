@@ -22,26 +22,28 @@
 
 # The evaluator command runs in the project root, with `{path}` replaced by the submitted file or directory.
 # Its last stdout line must be a JSON object:
-#   {"ok": true, "metrics": {"code": 59341, "time": 19.2, "memory": 8192}, "summary": "optional, one line"}
+#   {"ok": true, "metrics": {"time": 19.2, "memory": 8192, "code": 59341}, "summary": "AC"}
+# The summary key is optional and should be a single line.
+# Recommended summary format: verdict AC/WA/CE/RE/TLE/MLE/OLE + a brief detail when needed ("WA: expected x found y")
 # objectives rank the passed submissions (an array of "min METRIC" or "max METRIC").
 # Without objectives, the newest passed submission counts as the best.
 # Remember to describe your evaluator in GOAL.md.
 #
 # One track:
 # evaluator:
-#   command: python3 .substrate/evaluate.py {path}
-#   objectives: [min bytes]
+#   command: python3 .substrate/tools/eval.py {path}
+#   objectives: [min time, min memory, min code]
 #   timeout: 900          # seconds; the evaluator's process group is killed after this
 #   allow_edit: true      # (default false) allow agents to edit the evaluator
 #
 # Several tracks, ranked separately
 # evaluator:
 #   problem 1:
-#     command: python3 .substrate/evaluate1.py {path}
-#     objectives: [min code, min memory]
+#     command: python3 .substrate/tools/eval1.py {path}
+#     objectives: [min time]
 #     allow_edit: true
 #   problem 2:
-#     command: python3 .substrate/evaluate2.py {path}
+#     command: python3 .substrate/tools/eval2.py {path}
 #     allow_edit: true
 
 # Agent presets for `scalemas launch`, usually in ~/.config/scalemas/config.yaml.
