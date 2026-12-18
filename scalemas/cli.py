@@ -40,6 +40,9 @@ def launch(st, a):
     if a.name and len(presets) > 1:
         raise Reject('--name needs a single agent.')
     specs = [agents.preset(st, p) for p in presets]
+    if any(s['memory'] for s in specs) and not agents.memory_enforced():
+        print('warning: this machine cannot enforce the presets\' `memory` limits (no cgroup v2 memory controller '
+              'for your systemd user manager); the agents run without them.  See DEV.md#memory-limit.', file=sys.stderr)
     brief = a.brief or ''
     if a.brief_file:
         with open(a.brief_file) as f:

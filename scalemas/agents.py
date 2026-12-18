@@ -26,6 +26,8 @@ CONTINUE = ('Round {r}. Keep working on the task: search the board for what is n
 PAUSE = 5          # seconds between successful rounds
 TMUX = ['tmux', '-L', 'scalemas']
 CLAUDE_JSON = os.path.join(os.environ.get('CLAUDE_CONFIG_DIR') or os.path.expanduser('~'), '.claude.json')
+SIZE_UNITS = {'': 1, 'K': 2**10, 'M': 2**20, 'G': 2**30, 'T': 2**40}
+TASKS_MAX = 4096   # processes and threads in one agent's scope; threads count, so torch or a parallel build needs room
 
 
 def session(store):
@@ -94,7 +96,7 @@ def next_names(store, presets):
 
 
 def preset(store, name):
-    """Launch spec of a preset: cli, args, config (the CLI's own config text), env, model."""
+    """Launch spec of a preset: cli, args, config (the CLI's own config text), env, model, memory (bytes or None)."""
     presets = store.cfg['agents']
     if bad := [p for p in presets if '*' in p]:
         raise Reject(f'Preset names cannot contain *: {", ".join(bad)}.')
@@ -109,8 +111,14 @@ def preset(store, name):
         model = (tomllib.loads(conf) if cli == 'codex' else json.loads(conf)).get('model') if conf.strip() else None
     except ValueError as e:
         raise Reject(f'preset {name}: config is not valid {"TOML" if cli == "codex" else "JSON"}: {e}')
+    memory = None
+    if p.get('memory') is not None:
+        m = re.fullmatch(r'(\d+(?:\.\d+)?)\s*([KMGT]?)i?B?', str(p['memory']).strip(), re.I)
+        if not m:
+            raise Reject(f'preset {name}: memory must be a size such as 12G, not {p["memory"]!r}.')
+        memory = int(float(m[1]) * SIZE_UNITS[m[2].upper()])
     return dict(preset=name, cli=cli, args=[str(x) for x in p.get('args') or []], config=conf,
-                env={str(k): str(v) for k, v in (p.get('env') or {}).items()}, model=model or name)
+                env={str(k): str(v) for k, v in (p.get('env') or {}).items()}, model=model or name, memory=memory)
 
 
 def identity(rec):
@@ -296,6 +304,43 @@ def codex_session(ws):
             return meta['id']
 
 
+def unit(store, name):
+    """The systemd scope that holds an agent launched with a memory limit."""
+    return f'{session(store)}-{name}.scope'
+
+
+def scoped(store, rec, argv):
+    """Shell command running argv in a transient systemd user scope capped at rec['memory'] bytes, without swap
+    (with swap, a runaway allocation thrashes the machine instead of being killed).  The kernel's OOM killer then
+    picks its victim inside the scope, typically the agent's runaway command rather than its CLI, and the rest of the
+    scope goes on (OOMPolicy=continue; systemd's default stops the whole unit).  The scope holds
+    everything argv starts, including the board's MCP server and the evaluator runs it makes.  Without a limit,
+    argv as is.  Needs a systemd user manager (for agents started over SSH: `loginctl enable-linger`)."""
+    if not rec.get('memory'):
+        return shlex.join(argv)
+    m = rec['memory']
+    return shlex.join(['systemd-run', '--user', '--scope', '--collect', '--quiet', '--unit', unit(store, rec['name']),
+                       '-p', f'MemoryHigh={m * 9 // 10}', '-p', f'MemoryMax={m}', '-p', 'MemorySwapMax=0',
+                       '-p', f'TasksMax={TASKS_MAX}', '-p', 'OOMPolicy=continue', '--'] + argv)
+
+
+def stop_scope(store, rec):
+    """Kill what is left in the agent's scope, such as processes its commands left in the background."""
+    if rec.get('memory'):
+        subprocess.run(['systemctl', '--user', 'stop', unit(store, rec['name'])], capture_output=True)
+
+
+def memory_enforced():
+    """Whether the user's systemd manager can limit the memory of its scopes: cgroup v2 with the memory controller
+    delegated to user@UID.service.  Otherwise systemd accepts MemoryMax and silently ignores it."""
+    uid = os.getuid()
+    try:
+        with open(f'/sys/fs/cgroup/user.slice/user-{uid}.slice/user@{uid}.service/cgroup.controllers') as f:
+            return 'memory' in f.read().split()
+    except OSError:
+        return False
+
+
 def windows(store):
     r = subprocess.run([*TMUX, 'list-windows', '-t', '=' + session(store), '-F', '#{window_name}'],
                        capture_output=True, text=True)
@@ -380,16 +425,19 @@ def start(store, rec, resume=None, prompt=None, dry_run=False):
         write_hooks(store, rec)
         if rec['cli'] == 'claude' and rec['mode'] != 'loop':
             trust_claude(store.root)
+        stop_scope(store, rec)          # leftovers of the previous run would also block the scope's name
     q = shlex.quote
     sh = f'. {q(os.path.join(d, "env.sh"))}; '
     if rec['cli'] == 'claude':
         sh += f'export MCP_TOOL_TIMEOUT={TOOL_TIMEOUT * 1000}; '
+    if rec.get('memory'):
+        sh += 'echo 500 > /proc/self/oom_score_adj; '      # the global OOM killer, too, picks agents first
     if rec['mode'] == 'loop':
-        sh += shlex.join([BIN, '--project', store.root, '_loop', name])
+        sh += scoped(store, rec, [BIN, '--project', store.root, '_loop', name])
     elif resume:
-        sh += shlex.join(command(store, rec, resume=resume, prompt=bool(prompt)) + ([prompt] if prompt else []))
+        sh += scoped(store, rec, command(store, rec, resume=resume, prompt=bool(prompt)) + ([prompt] if prompt else []))
     else:
-        sh += shlex.join(command(store, rec)) + f' "$(cat {q(os.path.join(d, "prompt.md"))})"'
+        sh += scoped(store, rec, command(store, rec)) + f' "$(cat {q(os.path.join(d, "prompt.md"))})"'
     sh += f'; echo $? > {q(os.path.join(d, "exit_status"))}; echo "[agent exited]"; exec bash'  # keep the window and any error
     s, ws = session(store), store.workspace(name)
     exists = subprocess.run([*TMUX, 'has-session', '-t', '=' + s], capture_output=True).returncode == 0
@@ -461,6 +509,7 @@ def stop(store, name, now=False):
     if record(store, name).get('mode') == 'loop' and not now:
         return f'{name}: will stop after its current round'
     subprocess.run([*TMUX, 'kill-window', '-t', target(store, name)], capture_output=True)
+    stop_scope(store, record(store, name))
     return f'{name}: stopped'
 
 
@@ -471,6 +520,7 @@ def remove(store, name):
     if not os.path.isdir(d):
         raise Reject(f'There is no agent {name}.')
     subprocess.run([*TMUX, 'kill-window', '-t', target(store, name)], capture_output=True)
+    stop_scope(store, record(store, name))
     shutil.rmtree(d)
     return f'{name}: removed; its workspace {store.disp(store.workspace(name))} is kept'
 

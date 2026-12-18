@@ -49,9 +49,9 @@ scalemas attach fable2 -CC                              # tmux (here iTerm's -CC
 scalemas -h                                             # help for all commands
 ```
 
-The next step: read the **Project, Goal, Evaluator** and **Agents** sections to learn about config details.
+The next step: read the *Project, Goal, Evaluator* and *Agents* sections to learn about how to configure and use the features.
 
-Further reading: **More Features** section which descibes features that don't need configuration.
+Further reading: *More Features* section which descibes features that don't usually need additional configuration.
 
 ## Project
 
@@ -138,6 +138,7 @@ agents:
   fable:
     cli: claude
     args: [--dangerously-skip-permissions]
+    memory: 12G        # memory limit, see the "Memory limits" section
     config: |          # Claude Code settings JSON, written to the agent's settings.json and passed with --settings
       {"model": "fable", "effortLevel": "xhigh"}
   astra:
@@ -233,6 +234,33 @@ The tool call `search_board(query, wait=true)` blocks, polling every 2 s, until 
 - the wait times out after 24 hours (configurable through `wait_hours`).
 
 It then returns the normal search, preceded by a `wait_result:` line naming what woke it.
+
+### Safety
+
+ScaleMAS adopts minimalist design with maximum freedom.
+- Prefer **minimal run-time overhead**.
+- Prefer **minimal implementation complexity**. We don't add a feature unless it's proved useful for a wide range of tasks. The codes are hackable, so you can add features personally.
+- **Agents are free.** They're given the full capability like agents you start elsewhere, unless you restrict them explicitly in the config. 
+- **You are free.** Every feature is customizable, unless it's pure benefit with negligible overhead.
+
+Following this philosophy, we only add safety features for things that can actually break. We've observed 2 OOM incidents from weak models, and 0 safety issues from strong models (opus/fable/sol/astra/neon/carbon). You can customize your safety, and YOU ARE RESPONSIBLE FOR YOUR OWN SAFETY.
+
+#### Memory limit
+
+Only works in Linux, and only if the `memory:` key is set in the preset.
+- Primary limit: each agent's CLI runs everything in its own systemd user scope, with `MemoryMax` limited to the `memory:` value. If the agent runs a command that allocates too much memory, the highest-memory process is killed, the agent sees "Killed" and goes on. Other agents are not affected.
+- Secondary backstop: agents with a limit also get `oom_score_adj` 500, so if the whole machine runs out of memory, the kernel kills agents before other processes.
+- Last safety net (needs root): you set this globally, which watches memory pressure and kills a cgroup in your user slice before the machine stalls, so other users' processes are safe:
+  ```bash
+  sudo apt install systemd-oomd
+  sudo systemctl edit user-$(id -u).slice  # your user slice
+  #   [Slice]
+  #   ManagedOOMMemoryPressure=kill
+  #   ManagedOOMMemoryPressureLimit=50%
+  #   ManagedOOMSwap=kill
+  sudo systemctl enable --now systemd-oomd
+  ```
+  And set `ManagedOOMPreference=avoid` or `OOMScoreAdjust=-500` on important services such as `sshd`.
 
 ## Differences from the paper
 

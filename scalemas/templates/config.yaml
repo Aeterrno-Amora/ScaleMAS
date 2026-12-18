@@ -53,6 +53,7 @@
 #   fable:
 #     cli: claude                                 # available: claude, codex, agy
 #     args: [--dangerously-skip-permissions]      # extra CLI arguments
+#     memory: 12G                                 # (Linux) memory limit of everything the agent runs
 #     config: |                                   # Claude Code settings JSON, can be multi-line
 #       {"model": "fable", "effortLevel": "xhigh"}
 #   astra:

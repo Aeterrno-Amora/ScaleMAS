@@ -1,7 +1,7 @@
 """Agents: prompt rendering, presets and generated CLI configs (the MCP command must really serve; Codex must
 accept the overrides), launching into tmux windows, tell/ps/stop, states, and the loop runner, all driven against fake
 `claude` / `codex` / `agy` executables and a private tmux server."""
-import json, os, shutil, stat, subprocess, sys, tempfile, time, tomllib, unittest
+import json, os, shlex, shutil, stat, subprocess, sys, tempfile, time, tomllib, unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(HERE))
@@ -105,12 +105,25 @@ class Configs(unittest.TestCase):
         self.assertEqual(agents.preset(st, 'astra')['model'], 'gpt-6.2-astra')
         self.assertEqual(agents.preset(st, 'carbon')['model'], 'Gemini 4 Carbon (High)')
         self.assertEqual(agents.preset(st, 'claude'), dict(preset='claude', cli='claude', args=[], config='', env={},
-                                                           model='claude'))
+                                                           model='claude', memory=None))
         with self.assertRaisesRegex(Exception, "Unknown preset 'gemini'; defined: claude, codex, agy, fable, astra, carbon"):
             agents.preset(st, 'gemini')
         bad = tool_project(agents_yaml='agents:\n  b:\n    cli: claude\n    config: "{model: x}"\n')
         with self.assertRaisesRegex(Exception, 'preset b: config is not valid JSON'):
             agents.preset(bad, 'b')
+        bad = tool_project(agents_yaml='agents:\n  b:\n    cli: claude\n    memory: lots\n')
+        with self.assertRaisesRegex(Exception, "preset b: memory must be a size such as 12G, not 'lots'"):
+            agents.preset(bad, 'b')
+
+    def test_memory_scope(self):
+        st = tool_project(agents_yaml='agents:\n  big:\n    cli: claude\n    memory: 1.5G\n  small:\n    cli: claude\n    memory: 512MiB\n')
+        self.assertEqual(agents.preset(st, 'big')['memory'], 3 * 2**29)
+        self.assertEqual(agents.preset(st, 'small')['memory'], 2**29)
+        sh = shlex.split(agents.launch(st, rec(st, 'big', 'a1'), dry_run=True))[-1]
+        self.assertIn('echo 500 > /proc/self/oom_score_adj; systemd-run --user --scope --collect --quiet --unit '
+                      f'{agents.session(st)}-a1.scope -p MemoryHigh={3 * 2**29 * 9 // 10} -p MemoryMax={3 * 2**29} '
+                      f'-p MemorySwapMax=0 -p TasksMax={agents.TASKS_MAX} -p OOMPolicy=continue -- claude ', sh)
+        self.assertNotIn('systemd-run', agents.launch(st, rec(st, 'claude', 'a2'), dry_run=True))
 
     def test_claude_files_and_mcp_command(self):
         st = tool_project(agents_yaml=PRESETS)
