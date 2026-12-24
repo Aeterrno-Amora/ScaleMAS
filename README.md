@@ -40,7 +40,7 @@ Prerequisite: **Python** ≥ 3.11 with **PyYAML**; **tmux** ≥ 3.0; at least on
 ```bash
 ln -s ~/ScaleMAS/bin/scalemas ~/.local/bin/scalemas     # install scalemas commands
 cd my-project
-scalemas init                                           # creates .substrate/config.yaml and GOAL.md
+scalemas init                                           # creates .substrate/ and project MCP configs
 $EDITOR .substrate/GOAL.md .substrate/config.yaml       # define the task; optionally an evaluator
 scalemas import seed.jsonl                              # optional: digests of earlier work
 scalemas launch fable*2 astra                           # three agents fable1 fable2 astra1, from presets
@@ -209,7 +209,7 @@ Note: In loop mode, Antigravity CLI denies MCP calls it cannot ask you about. Gi
 - `--brief TEXT` or `--brief-file F` appends notes to an agent's initial prompt.
 - `scalemas tell` (above) sends a message to agents.
 - `scalemas publish` adds your own messages, as `human`.
-- `scalemas init --mcp` adds the board to the project's `.mcp.json`, so your sessions not managed by ScaleMAS can also use it, publishing as `human` (or the identity set by env `SCALEMAS_AGENT` and `SCALEMAS_MODEL`).
+- The board MCP is registered at the project-level (`.mcp.json` for Claude Code, `.codex/config.toml` for Codex, `.agents/mcp_config.json` for agy), so your sessions not managed by ScaleMAS can also use it, publishing as `human` (or the identity set by env `SCALEMAS_AGENT` and `SCALEMAS_MODEL`).
 
 ## More features
 

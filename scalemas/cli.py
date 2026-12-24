@@ -1,5 +1,5 @@
 """Command line: `scalemas COMMAND ...` (see `scalemas -h`)."""
-import argparse, json, os, shutil, sys
+import argparse, json, os, re, shutil, sys, tomllib
 from collections import Counter
 from . import agents, server
 from .store import MSG_RE, SUBDIR, Reject, Store, find_root, num
@@ -7,27 +7,87 @@ from .store import MSG_RE, SUBDIR, Reject, Store, find_root, num
 HERE = os.path.dirname(os.path.abspath(__file__))
 
 
-def init(root, mcp):
+def update_json_mcp(path, entry):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    conf = {}
+    if os.path.exists(path):
+        with open(path) as fh:
+            try:
+                conf = json.load(fh)
+            except ValueError as e:
+                raise Reject(f'{path}: {e}')
+    conf.setdefault('mcpServers', {})['scalemas'] = entry
+    with open(path, 'w') as fh:
+        json.dump(conf, fh, indent=2)
+        fh.write('\n')
+
+
+def toml_header(line):
+    """Dotted key path of a TOML table header line, or None."""
+    if not re.match(r'^\s*\[', line):
+        return None
+    try:
+        d = tomllib.loads(line)
+    except ValueError:
+        return None
+    path = []
+    while isinstance(d, dict) and len(d) == 1:
+        k, d = next(iter(d.items()))
+        path.append(k)
+    return tuple(path)
+
+
+def update_codex_mcp(path, root):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    text = ''
+    if os.path.exists(path):
+        with open(path) as fh:
+            text = fh.read()
+        try:
+            tomllib.loads(text)
+        except ValueError as e:
+            raise Reject(f'{path}: {e}')
+    kept, skip = [], False
+    for line in text.splitlines(keepends=True):
+        if hdr := toml_header(line):
+            skip = hdr[:2] == ('mcp_servers', 'scalemas')
+        if not skip:
+            kept.append(line)
+    section = '\n'.join([
+        '[mcp_servers.scalemas]',
+        f'command = {agents.toml_value(agents.BIN)}',
+        f'args = {agents.toml_value(["--project", root, "serve"])}',
+        'env_vars = ["SCALEMAS_AGENT", "SCALEMAS_MODEL"]',
+        f'tool_timeout_sec = {agents.TOOL_TIMEOUT}',
+    ]) + '\n'
+    head = ''.join(kept).rstrip()
+    updated = (head + '\n\n' if head else '') + section
+    try:
+        tomllib.loads(updated)
+    except ValueError as e:
+        raise Reject(f'{path}: cannot add [mcp_servers.scalemas]: {e}')
+    with open(path, 'w') as fh:
+        fh.write(updated)
+
+
+def init(root):
     d = os.path.join(root, SUBDIR)
     os.makedirs(d, exist_ok=True)
     for f in ('config.yaml', 'GOAL.md'):
         if not os.path.exists(os.path.join(d, f)):
             shutil.copyfile(os.path.join(HERE, 'templates', f), os.path.join(d, f))
     Store(root)
-    out = [f'{d}: config.yaml, GOAL.md (describe the task there before launching agents)']
-    if mcp:
-        f = os.path.join(root, '.mcp.json')
-        conf = {}
-        if os.path.exists(f):
-            with open(f) as fh:
-                conf = json.load(fh)
-        conf.setdefault('mcpServers', {})['scalemas'] = {
-            'command': agents.BIN, 'args': ['--project', root, 'serve'],
-            'env': {'SCALEMAS_AGENT': '${SCALEMAS_AGENT:-human}', 'SCALEMAS_MODEL': '${SCALEMAS_MODEL:-}'}}
-        with open(f, 'w') as fh:
-            json.dump(conf, fh, indent=2)
-        out.append(f'{f}: your Claude Code sessions in this project get the board tools after approving the server')
-    return '\n'.join(out)
+    base = {'command': agents.BIN, 'args': ['--project', root, 'serve']}
+    update_json_mcp(os.path.join(root, '.mcp.json'), dict(
+        base, env={'SCALEMAS_AGENT': '${SCALEMAS_AGENT:-human}', 'SCALEMAS_MODEL': '${SCALEMAS_MODEL:-}'}))
+    update_codex_mcp(os.path.join(root, '.codex', 'config.toml'), root)
+    # No env override: agy does not expand ${...} and passes the CLI environment to stdio servers (also used when
+    # the root config takes precedence over a workspace's .agents/mcp_config.json inside a git repository).
+    update_json_mcp(os.path.join(root, '.agents', 'mcp_config.json'), dict(base, timeoutSeconds=agents.TOOL_TIMEOUT))
+    return '\n'.join([
+        f'{d}: config.yaml, GOAL.md (describe the task there before launching agents)',
+        f'{root}: MCP configured in .mcp.json (Claude Code), .codex/config.toml (Codex), .agents/mcp_config.json (agy)',
+    ])
 
 
 def launch(st, a):
@@ -95,8 +155,7 @@ def main(argv=None):
     ap.add_argument('--project', help='project root (default: nearest directory with .substrate/ at or above the cwd)')
     sub = ap.add_subparsers(dest='cmd', required=True)
 
-    p = sub.add_parser('init', help='create .substrate/ in the current directory')
-    p.add_argument('--mcp', action='store_true', help='also register the server in the project .mcp.json')
+    sub.add_parser('init', help='create .substrate/ and project MCP configs in the current directory')
 
     sub.add_parser('serve', help='MCP stdio server (used by agent configs)')
 
@@ -179,7 +238,7 @@ def main(argv=None):
 
     try:
         if a.cmd == 'init':
-            print(init(os.path.realpath(a.project or os.getcwd()), a.mcp))
+            print(init(os.path.realpath(a.project or os.getcwd())))
             return
         root = os.path.realpath(a.project) if a.project else (None if a.cmd == 'serve' else find_root())
         if a.cmd == 'serve':

@@ -5,7 +5,7 @@ import json, os, shlex, shutil, stat, subprocess, sys, tempfile, time, tomllib, 
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(HERE))
-from scalemas import agents  # noqa: E402
+from scalemas import agents, cli  # noqa: E402
 agents.CLAUDE_JSON = os.path.join(tempfile.mkdtemp(), '.claude.json')     # not the user's
 from scalemas.store import SUBDIR, Store  # noqa: E402
 from test_store import project, read, write  # noqa: E402
@@ -185,6 +185,69 @@ class Configs(unittest.TestCase):
         out = subprocess.run(['codex'] + opts + ['mcp', 'list'], capture_output=True, text=True)
         self.assertEqual(out.returncode, 0, out.stderr)            # Codex accepts every override
         self.assertRegex(out.stdout, r'scalemas\s+\S+/bin/scalemas\s+--project \S+ serve\s+SCALEMAS_AGENT=\*+, SCALEMAS_MODEL')
+
+    def test_init_project_mcp(self):
+        root = os.path.realpath(tempfile.mkdtemp())
+        # Pre-existing configs for other servers/settings are preserved across init runs.
+        write(os.path.join(root, '.mcp.json'), json.dumps({'mcpServers': {'other': {'command': 'x'}}}))
+        os.makedirs(os.path.join(root, '.agents'))
+        write(os.path.join(root, '.agents', 'mcp_config.json'), json.dumps({'mcpServers': {'other': {'command': 'y'}}}))
+        os.makedirs(os.path.join(root, '.codex'))
+        write(os.path.join(root, '.codex', 'config.toml'),
+              '# project settings\nmodel = "gpt-5"\n\n[mcp_servers.scalemas]\ncommand = "old"\n\n'
+              '[mcp_servers.other]\ncommand = "z"\n')
+
+        res = subprocess.run([agents.BIN, '--project', root, 'init', '--mcp'], capture_output=True, text=True)
+        self.assertNotEqual(res.returncode, 0)                      # --mcp flag was removed
+
+        out = cli.init(root)
+        self.assertIn('.mcp.json', out)
+        self.assertIn('.codex/config.toml', out)
+        self.assertIn('.agents/mcp_config.json', out)
+
+        claude = json.loads(read(os.path.join(root, '.mcp.json')))
+        self.assertEqual(claude['mcpServers']['other'], {'command': 'x'})
+        self.assertEqual(claude['mcpServers']['scalemas'], {
+            'command': agents.BIN, 'args': ['--project', root, 'serve'],
+            'env': {'SCALEMAS_AGENT': '${SCALEMAS_AGENT:-human}', 'SCALEMAS_MODEL': '${SCALEMAS_MODEL:-}'}})
+
+        agy = json.loads(read(os.path.join(root, '.agents', 'mcp_config.json')))
+        self.assertEqual(agy['mcpServers']['other'], {'command': 'y'})
+        self.assertEqual(agy['mcpServers']['scalemas'], {
+            'command': agents.BIN, 'args': ['--project', root, 'serve'], 'timeoutSeconds': agents.TOOL_TIMEOUT})
+
+        codex_text = read(os.path.join(root, '.codex', 'config.toml'))
+        self.assertIn('# project settings', codex_text)
+        codex = tomllib.loads(codex_text)
+        self.assertEqual(codex['model'], 'gpt-5')
+        self.assertEqual(codex['mcp_servers']['other'], {'command': 'z'})
+        self.assertEqual(codex['mcp_servers']['scalemas'], {
+            'command': agents.BIN, 'args': ['--project', root, 'serve'],
+            'env_vars': ['SCALEMAS_AGENT', 'SCALEMAS_MODEL'], 'tool_timeout_sec': agents.TOOL_TIMEOUT})
+
+        # Re-running init is idempotent.
+        cli.init(root)
+        self.assertEqual(read(os.path.join(root, '.codex', 'config.toml')), codex_text)
+
+        # The agy/Codex command actually serves and defaults to author human.
+        srv = dict(agy['mcpServers']['scalemas'], env={})
+        self.assertIn('Published as M0.', serve_publish(srv, root))
+        st = Store(root)
+        st.refresh()
+        self.assertEqual((st.msgs[0]['author'], st.msgs[0]['model']), ('human', ''))
+
+        if shutil.which('codex'):
+            codex_home = tempfile.mkdtemp()
+            write(os.path.join(codex_home, 'config.toml'),
+                  f'[projects.{json.dumps(root)}]\ntrust_level = "trusted"\n')
+            got = subprocess.run(['codex', 'mcp', 'get', 'scalemas', '--json'], cwd=root,
+                                 env=dict(os.environ, CODEX_HOME=codex_home), capture_output=True, text=True)
+            self.assertEqual(got.returncode, 0, got.stderr)
+            info = json.loads(got.stdout)
+            self.assertEqual(info['transport']['command'], agents.BIN)
+            self.assertEqual(info['transport']['args'], ['--project', root, 'serve'])
+            self.assertEqual(info['transport']['env_vars'], ['SCALEMAS_AGENT', 'SCALEMAS_MODEL'])
+            self.assertEqual(info['tool_timeout_sec'], agents.TOOL_TIMEOUT)
 
 
 class Fakes(unittest.TestCase):
